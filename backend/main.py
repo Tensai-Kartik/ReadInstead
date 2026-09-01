@@ -4,7 +4,8 @@ import tempfile
 import logging
 import asyncio
 import json
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, status
+import datetime
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, status
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -851,6 +852,33 @@ async def save_note_endpoint(req: SaveNoteRequest):
     """Saves user personal study notes for a video into Supabase."""
     success = await db_service.save_user_note(req.video_id, req.content, req.user_id)
     return {"status": "success" if success else "error"}
+
+@app.get("/api/cron/keepalive", status_code=status.HTTP_200_OK)
+@app.get("/api/health", status_code=status.HTTP_200_OK)
+async def keepalive_cron_endpoint(authorization: Optional[str] = Header(None)):
+    """Keepalive ping endpoint for Vercel / external cron to keep Supabase & Render active."""
+    cron_secret = os.environ.get("CRON_SECRET")
+    if cron_secret and authorization != f"Bearer {cron_secret}":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Invalid or missing CRON_SECRET header"
+        )
+
+    db_connected = False
+    try:
+        client = db_service._get_client()
+        if client:
+            client.table("videos").select("id").limit(1).execute()
+            db_connected = True
+    except Exception as e:
+        logger.warning(f"Keepalive database check error: {e}")
+
+    return {
+        "status": "ok",
+        "service": "ReadInstead Backend API",
+        "database_connected": db_connected,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+    }
 
 if __name__ == "__main__":
     import uvicorn

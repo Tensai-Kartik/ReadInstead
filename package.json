@@ -28,6 +28,9 @@
   ],
   "author": "Tensai-Kartik",
   "license": "MIT",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.109.0"
+  },
   "devDependencies": {
     "concurrently": "^9.2.4"
   }
