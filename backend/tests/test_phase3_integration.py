@@ -425,3 +425,43 @@ async def test_video_without_audio_stream_rejected_explicitly():
         async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
             r = await ac.post("/api/process-file", files={"file": ("no_audio.mp4", raw, "video/mp4")})
             assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_youtube_duration_derived_from_real_transcript_when_metadata_blocked():
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    app_main.db_service._client = fake_db
+    app_main.job_manager._jobs.clear()
+    app_main.job_manager._jobs_by_video_id.clear()
+    call_log = []
+    factory, _ = p2._make_mock_groq_factory(call_log)
+
+    class _PatchedGroqSvc(GroqOpenAIService):
+        def __init__(self, pool_manager=None):
+            effective_pool = pool_manager if (pool_manager and pool_manager.keys) else GroqKeyPoolManager(["gsk_mock_1"])
+            super().__init__(pool_manager=effective_pool, client_factory=factory)
+            self.client.min_delay_seconds = 0.0
+
+    # Metadata blocked on cloud IP (duration_seconds=0), but captions succeeded through [04:45]
+    meta_mock = AsyncMock(return_value={
+        "title": "Cloud Bot-Gated Lecture",
+        "channel": "CS",
+        "duration": None,
+        "duration_seconds": 0,
+        "thumbnail_url": "https://example.com/t.jpg",
+    })
+    tr_mock = AsyncMock(return_value=p2._build_transcript(num_segments=10, words_per_seg=45, step_sec=30))
+    user_a = "11111111-1111-4111-8111-111111111111"
+
+    try:
+        with patch.object(app_main.whisper_service, "fetch_youtube_metadata", meta_mock), \
+             patch.object(app_main.whisper_service, "fetch_youtube_transcript", tr_mock), \
+             patch.object(app_main, "GroqOpenAIService", _PatchedGroqSvc):
+            async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+                r = await ac.post("/api/process-url", json={"url": "https://www.youtube.com/watch?v=cloudDur123", "user_id": user_a})
+                assert r.status_code == 200
+                body = r.json()
+                assert body["video"]["duration_seconds"] == 285  # last ts 04:30 (270s) + 15s
+    finally:
+        app_main.db_service._client = orig_client

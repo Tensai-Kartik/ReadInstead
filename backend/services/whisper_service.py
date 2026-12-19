@@ -290,7 +290,8 @@ class LocalWhisperService:
                         'quiet': True,
                         'no_warnings': True,
                         'skip_download': True,
-                        'socket_timeout': 10,
+                        'ignore_no_formats_error': True,
+                        'socket_timeout': 6,
                     }
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info = ydl.extract_info(f"https://www.youtube.com/watch?v={youtube_id}", download=False)
@@ -457,12 +458,13 @@ class LocalWhisperService:
                     'skip_download': True,
                     'writeautomaticsub': True,
                     'writesubtitles': True,
+                    'ignore_no_formats_error': True,
                     'subtitleslangs': ['en', 'en-US', 'en-GB', 'en.*'],
                     'subtitlesformat': 'vtt/srt/best',
                     'outtmpl': os.path.join(tmpdir, 'sub'),
                     'quiet': True,
                     'no_warnings': True,
-                    'socket_timeout': 10,
+                    'socket_timeout': 6,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([f"https://www.youtube.com/watch?v={youtube_id}"])

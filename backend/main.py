@@ -244,11 +244,6 @@ async def _execute_youtube_pipeline_job(
         meta = await whisper_service.fetch_youtube_metadata(youtube_id)
         video_title = meta.get("title") or f"YouTube Video ({youtube_id})"
         duration_sec = int(meta.get("duration_seconds") or 0)
-        if duration_sec <= 0 or not meta.get("duration"):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unable to resolve real video duration from YouTube metadata."
-            )
 
         if progress_queue:
             await progress_queue.put(("meta", 1, 1, f"Metadata retrieved: {video_title[:40]}..."))
@@ -256,10 +251,29 @@ async def _execute_youtube_pipeline_job(
 
         transcript = await whisper_service.fetch_youtube_transcript(youtube_id)
         if not transcript or not whisper_service.validate_transcript(transcript):
+            detail = (
+                "Unable to retrieve captions or metadata from YouTube (YouTube may be blocking cloud server requests). Please try again or upload an MP4/audio file directly."
+                if duration_sec <= 0
+                else "No real captions or transcript are available for this YouTube video."
+            )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="No real captions or transcript are available for this YouTube video."
+                detail=detail,
             )
+
+        if duration_sec <= 0 or not meta.get("duration"):
+            from services.groq_service import TokenManager
+            segs = TokenManager.split_into_semantic_segments(transcript)
+            max_ts = max((int(s.get("start_seconds") or 0) for s in segs), default=0)
+            if max_ts > 0:
+                duration_sec = max_ts + 15
+                meta["duration_seconds"] = duration_sec
+                meta["duration"] = whisper_service.format_duration(duration_sec)
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Unable to resolve real video duration from YouTube metadata."
+                )
 
         word_count = len(transcript.split())
         if progress_queue:

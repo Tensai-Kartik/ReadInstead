@@ -1,6 +1,7 @@
 import { ProcessedVideo, ProcessingStep, RAGChatMessage, RAGSource } from '../types';
 import { extractYouTubeId } from '../lib/utils';
 import { getApiUrl, getBackendUrl, isBackendConfigured, isLiveProduction } from '../lib/config';
+import { wakeUpRenderBackend } from './backendHealth';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -172,35 +173,58 @@ export async function processVideoPipeline(
     ? getApiUrl('/api/process-file-stream')
     : getApiUrl('/api/process-url-stream');
 
-  let response: Response;
+  let response: Response | undefined;
+  const authHeaders = await getAuthHeaders();
 
-  try {
-    const authHeaders = await getAuthHeaders();
+  const sendStreamRequest = async (): Promise<Response> => {
     if (isFile) {
       const formData = new FormData();
       formData.append('file', urlOrFile);
       if (userId) formData.append('user_id', userId);
-      response = await fetch(streamEndpoint, {
+      return await fetch(streamEndpoint, {
         method: 'POST',
         headers: { ...authHeaders },
         body: formData,
       });
-    } else {
-      response = await fetch(streamEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          url: urlOrTitle,
-          user_id: userId,
-        }),
-      });
     }
+    return await fetch(streamEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        url: urlOrTitle,
+        user_id: userId,
+      }),
+    });
+  };
+
+  try {
+    response = await sendStreamRequest();
   } catch (netErr: any) {
-    // Recover from transient HTTP/2 or proxy socket resets on YouTube URLs using async + polling
-    if (!isFile && isUrl && youtubeId && isBackendConfigured()) {
+    const activeBackendUrl = getBackendUrl();
+    const configured = isBackendConfigured();
+
+    // If Render Free Tier is asleep/waking (ERR_CONNECTION_CLOSED / Failed to fetch),
+    // wait for /health to come online (up to 60s) and retry automatically.
+    if (configured && activeBackendUrl) {
+      steps[0].description = 'Waking up Render backend server (may take 30–50s on free tier)...';
+      if (onProgress) onProgress([...steps], 5);
+
+      const wakeRes = await wakeUpRenderBackend(activeBackendUrl, (_attempt, _max, statusText) => {
+        steps[0].description = statusText;
+        if (onProgress) onProgress([...steps], 5);
+      });
+
+      if (wakeRes.success) {
+        try {
+          response = await sendStreamRequest();
+        } catch {}
+      }
+    }
+
+    // Fallback for YouTube URLs if streaming socket still failed after wake-up
+    if (!response && !isFile && isUrl && youtubeId && configured) {
       try {
         await new Promise((r) => setTimeout(r, 1500));
-        const authHeaders = await getAuthHeaders();
         const asyncRes = await fetch(getApiUrl('/api/process-url-async'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -221,29 +245,29 @@ export async function processVideoPipeline(
       } catch {}
     }
 
-    const isConnRefused =
-      netErr.message?.includes('Failed to fetch') ||
-      netErr.message?.includes('NetworkError') ||
-      netErr.name === 'TypeError';
-    const isLive = isLiveProduction();
-    const activeBackendUrl = getBackendUrl();
-    const configured = isBackendConfigured();
+    if (!response) {
+      const isConnRefused =
+        netErr.message?.includes('Failed to fetch') ||
+        netErr.message?.includes('NetworkError') ||
+        netErr.name === 'TypeError';
+      const isLive = isLiveProduction();
 
-    let errorMsg: string;
-    if (isLive && !configured) {
-      errorMsg = `Live Backend Not Connected: Please click 'Connect Backend' in the top header or sidebar to configure your Render backend URL (e.g. https://your-service.onrender.com).`;
-    } else if (isLive && isConnRefused) {
-      errorMsg = `Render Backend Sleeping or Unreachable (${activeBackendUrl}): On Render's free tier, servers sleep after 15 minutes of inactivity. Please wait 30 seconds for the instance to wake up or check your Backend Status in the header.`;
-    } else if (isConnRefused) {
-      errorMsg = `Backend Offline: Could not connect to ${activeBackendUrl || 'http://localhost:8000'}. Please start your FastAPI server (npm run backend).`;
-    } else {
-      errorMsg = `Connection error: ${netErr.message || 'Unable to connect to ReadInstead backend server.'}`;
+      let errorMsg: string;
+      if (isLive && !configured) {
+        errorMsg = `Live Backend Not Connected: Please click 'Connect Backend' in the top header or sidebar to configure your Render backend URL (e.g. https://your-service.onrender.com).`;
+      } else if (isLive && isConnRefused) {
+        errorMsg = `Render Backend Sleeping or Unreachable (${activeBackendUrl}): On Render's free tier, servers sleep after 15 minutes of inactivity. Please wait 30 seconds for the instance to wake up or check your Backend Status in the header.`;
+      } else if (isConnRefused) {
+        errorMsg = `Backend Offline: Could not connect to ${activeBackendUrl || 'http://localhost:8000'}. Please start your FastAPI server (npm run backend).`;
+      } else {
+        errorMsg = `Connection error: ${netErr.message || 'Unable to connect to ReadInstead backend server.'}`;
+      }
+
+      steps[0].status = 'error';
+      steps[0].description = errorMsg;
+      if (onProgress) onProgress([...steps], 0);
+      throw new Error(errorMsg);
     }
-
-    steps[0].status = 'error';
-    steps[0].description = errorMsg;
-    if (onProgress) onProgress([...steps], 0);
-    throw new Error(errorMsg);
   }
 
   if (!response.ok) {
@@ -435,7 +459,8 @@ export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[
   const endpoint = getApiUrl(path);
 
   const authHeaders = await getAuthHeaders();
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const delaysMs = [2500, 5000, 8000];
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
     try {
       const response = await fetch(endpoint, { headers: { ...authHeaders } });
       if (response.ok) {
@@ -446,8 +471,8 @@ export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[
       }
       return [];
     } catch (err) {
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1500));
+      if (attempt < delaysMs.length) {
+        await new Promise((r) => setTimeout(r, delaysMs[attempt]));
         continue;
       }
       console.warn('Failed to fetch videos from server:', err);
