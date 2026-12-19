@@ -196,6 +196,31 @@ export async function processVideoPipeline(
       });
     }
   } catch (netErr: any) {
+    // Recover from transient HTTP/2 or proxy socket resets on YouTube URLs using async + polling
+    if (!isFile && isUrl && youtubeId && isBackendConfigured()) {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        const authHeaders = await getAuthHeaders();
+        const asyncRes = await fetch(getApiUrl('/api/process-url-async'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ url: urlOrTitle, user_id: userId }),
+        });
+        if (asyncRes.ok) {
+          const asyncJson = await asyncRes.json();
+          if (asyncJson.status === 'completed' && asyncJson.payload) {
+            steps.forEach((s) => (s.status = 'completed'));
+            if (onProgress) onProgress([...steps], 100);
+            return normalizeProcessedPayload(asyncJson.payload, videoId, videoTitle, urlOrTitle, userId);
+          }
+          const polled = await pollVideoStatusUntilComplete(youtubeId, steps, onProgress, userId, 30);
+          if (polled) {
+            return normalizeProcessedPayload(polled, videoId, videoTitle, urlOrTitle, userId);
+          }
+        }
+      } catch {}
+    }
+
     const isConnRefused =
       netErr.message?.includes('Failed to fetch') ||
       netErr.message?.includes('NetworkError') ||
@@ -409,17 +434,24 @@ export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[
   const path = `/api/videos?user_id=${encodeURIComponent(userId)}`;
   const endpoint = getApiUrl(path);
 
-  try {
-    const authHeaders = await getAuthHeaders();
-    const response = await fetch(endpoint, { headers: { ...authHeaders } });
-    if (response.ok) {
-      const data = await response.json();
-      if (Array.isArray(data.videos)) {
-        return data.videos;
+  const authHeaders = await getAuthHeaders();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(endpoint, { headers: { ...authHeaders } });
+      if (response.ok) {
+        const data = await response.json();
+        if (Array.isArray(data.videos)) {
+          return data.videos;
+        }
       }
+      return [];
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      console.warn('Failed to fetch videos from server:', err);
     }
-  } catch (err) {
-    console.warn('Failed to fetch videos from server:', err);
   }
   return [];
 }

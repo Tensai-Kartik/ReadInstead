@@ -431,8 +431,13 @@ async def process_url_stream_endpoint(
 
             if joined:
                 yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': 60, 'message': 'Joining active processing job for this video...'})}\n\n"
+                idle_ticks = 0
                 while not job.task.done():
                     await asyncio.sleep(0.25)
+                    idle_ticks += 1
+                    if idle_ticks >= 32:
+                        idle_ticks = 0
+                        yield ": keepalive\n\n"
                 final_payload = await asyncio.shield(job.task)
                 vid_id = (final_payload.get("video") or {}).get("id")
                 user_note = ""
@@ -443,9 +448,11 @@ async def process_url_stream_endpoint(
                         user_note = scoped.get("personal_note", "")
                 final_payload = _build_user_scoped_payload_copy(final_payload, personal_note=user_note, deduplicated=True)
             else:
+                idle_ticks = 0
                 while not job.task.done() or not progress_queue.empty():
                     try:
                         stage, curr, total, msg = await asyncio.wait_for(progress_queue.get(), timeout=0.25)
+                        idle_ticks = 0
                         if stage == "meta":
                             yield f"data: {json.dumps({'type': 'progress', 'step_id': 1, 'status': 'completed', 'progress': 15, 'message': msg})}\n\n"
                             yield f"data: {json.dumps({'type': 'progress', 'step_id': 2, 'status': 'completed', 'progress': 30, 'message': 'Caption stream ready'})}\n\n"
@@ -461,7 +468,10 @@ async def process_url_stream_endpoint(
                         elif stage == "qna_generation":
                             yield f"data: {json.dumps({'type': 'progress', 'step_id': 6, 'status': 'in_progress', 'progress': 84, 'message': msg})}\n\n"
                     except asyncio.TimeoutError:
-                        pass
+                        idle_ticks += 1
+                        if idle_ticks >= 32:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
                 final_payload = await asyncio.shield(job.task)
 
             for s_id, pct, label in [
@@ -483,7 +493,7 @@ async def process_url_stream_endpoint(
         finally:
             clear_tracker()
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.post("/api/process-url-async", status_code=status.HTTP_202_ACCEPTED)
@@ -606,6 +616,12 @@ async def process_url_endpoint(
         )
     finally:
         clear_tracker()
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
 
 ALLOWED_MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -762,9 +778,11 @@ async def process_file_stream_endpoint(
                 )
             )
 
+            idle_ticks = 0
             while not gen_task.done():
                 try:
                     stage, curr, total, msg = await asyncio.wait_for(progress_queue.get(), timeout=0.25)
+                    idle_ticks = 0
                     if stage == "processing_chunks":
                         pct = int(60 + (curr / total) * 18)
                         yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': pct, 'message': msg})}\n\n"
@@ -773,7 +791,10 @@ async def process_file_stream_endpoint(
                     elif stage == "qna_generation":
                         yield f"data: {json.dumps({'type': 'progress', 'step_id': 6, 'status': 'in_progress', 'progress': 84, 'message': msg})}\n\n"
                 except asyncio.TimeoutError:
-                    pass
+                    idle_ticks += 1
+                    if idle_ticks >= 32:
+                        idle_ticks = 0
+                        yield ": keepalive\n\n"
 
             llm_output = await gen_task
             yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'completed', 'progress': 80, 'message': 'Executive summary generated'})}\n\n"
@@ -846,7 +867,7 @@ async def process_file_stream_endpoint(
                     pass
             clear_tracker()
 
-    return StreamingResponse(file_event_generator(), media_type="text/event-stream")
+    return StreamingResponse(file_event_generator(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 @app.post("/api/process-file", status_code=status.HTTP_200_OK)
 async def process_mp4_file(
