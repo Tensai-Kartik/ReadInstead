@@ -1,0 +1,62 @@
+{
+  "timestamp_utc": "2026-12-19T11:25:56.613512+00:00",
+  "checks": [
+    {
+      "name": "cache_youtube_id_extraction",
+      "status": "passed",
+      "cases_tested": 6
+    },
+    {
+      "name": "cache_sha256_determinism",
+      "status": "passed"
+    },
+    {
+      "name": "cache_incomplete_payload_invalidation",
+      "status": "passed"
+    },
+    {
+      "name": "verify_supabase_ensure_user_exists_implemented",
+      "status": "passed",
+      "detail": "SupabaseDatabaseService._ensure_user_exists must be defined for save_chat_message."
+    },
+    {
+      "name": "verify_fetch_all_videos_user_isolation",
+      "status": "passed",
+      "detail": "SupabaseDatabaseService.fetch_all_videos must scope results strictly via history + user_id."
+    },
+    {
+      "name": "verify_notes_user_isolation",
+      "status": "passed",
+      "detail": "fetch_complete_video_payload must filter notes by user_id."
+    },
+    {
+      "name": "verify_rag_chunk_non_inverted_time_ranges",
+      "status": "passed",
+      "inverted_chunks": []
+    },
+    {
+      "name": "verify_token_chunker_unpunctuated_text_bounded",
+      "status": "passed",
+      "chunk_count": 5,
+      "max_chunk_tokens": 3485,
+      "hard_max_limit": 4000
+    },
+    {
+      "name": "verify_whisper_missing_dependency_explicit_error",
+      "status": "passed",
+      "error_message": "",
+      "faster_whisper_installed": true
+    },
+    {
+      "name": "verify_youtube_transcript_english_selection",
+      "status": "passed",
+      "source_used": "youtube-transcript-api",
+      "sample_prefix": "[00:04] This is a 3. [00:06] It's sloppily written and rendered at an extremely low resolution of 28x28 pixels, [00:10] "
+    },
+    {
+      "name": "live_supabase_cross_user_caching",
+      "status": "UNTESTED",
+      "reason": "Missing SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY/SUPABASE_ANON_KEY in environment"
+    }
+  ]
+}

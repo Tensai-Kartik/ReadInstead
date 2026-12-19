@@ -6,7 +6,6 @@ import {
   Play,
   Bot,
   User,
-  Zap,
   Copy,
   Check,
   Trash2,
@@ -102,7 +101,7 @@ export const AIChatAssistant: React.FC<AIChatAssistantProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [videoId, videoTitle]);
+  }, [videoId, videoTitle, user?.id]);
 
   // Scroll internal chat container to bottom when messages update (without scrolling the outer window/page)
   useEffect(() => {

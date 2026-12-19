@@ -35,11 +35,12 @@
 - **Database / Auth Client**: `@supabase/supabase-js`
 
 ### Backend
-- **Framework**: FastAPI (Python 3.10+)
-- **ASR (Speech-to-Text)**: Local `faster-whisper`
-- **LLM Engine**: Groq Cloud (Llama 3.3 70B Versatile, Llama 3.1 8B Instant)
-- **RAG & Key Rotation**: Key pool failover & semantic temporal search
-- **Database**: Supabase PostgreSQL with `pgvector`
+- **Framework**: FastAPI + Uvicorn (Python 3.11+)
+- **Ingestion & Media**: `youtube-transcript-api` (v1.x, English-prioritized), `yt-dlp` fallback, `FFmpeg` / `ffprobe`
+- **ASR (Speech-to-Text)**: Local `faster-whisper` (`base`, `int8` CPU, 16 kHz PCM via FFmpeg + VAD silence filtering, 50 MB upload cap)
+- **LLM Engine**: Groq OpenAI-compatible API (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `groq/compound-mini`, `groq/compound`)
+- **Reliability & RAG**: `RateLimitedGroqClient` (per-key `429` cooldown, key-first rotation, client reuse), `TokenManager` (`HARD_MAX_CHUNK_INPUT_TOKENS = 4000`), recursive hierarchical synthesis, per-chunk DB checkpointing, single-process `VideoJobManager`, and hybrid temporal + semantic RAG chat
+- **Database**: Supabase Auth & PostgreSQL (row-level security enforced via `auth.uid()`, batched queries, YouTube ID & SHA-256 caching)
 
 ---
 
@@ -47,15 +48,16 @@
 
 ```mermaid
 graph TD
-    A[YouTube URL / MP4 File] --> B[FastAPI Backend]
-    B --> C[yt-dlp Audio Extraction]
-    C --> D[faster-whisper Acoustic Tokenization]
-    D --> E[Token-Aware Smart Chunker ~3,500 tokens]
-    E --> F[Groq LLM Key-Pool Rotation]
-    F --> G[Hierarchical Synthesis & Grounded Q&A]
-    G --> H[(Supabase Database & Vector Store)]
-    H --> I[Vite React Frontend Workspace]
-    I --> J[Summary, Video Player, Quiz & Flashcards, RAG Chat]
+    A[YouTube URL / Uploaded Media <= 50MB] --> B[FastAPI Backend + VideoJobManager]
+    B --> C1[YouTube Captions: youtube-transcript-api / yt-dlp]
+    B --> C2[Local Media: FFmpeg 16kHz PCM + faster-whisper]
+    C1 --> D[TokenManager Smart Chunker <= 4,000 tokens]
+    C2 --> D
+    D --> E[RateLimitedGroqClient + Per-Key Cooldown Rotation]
+    E --> F[Recursive Hierarchical Synthesis, Q&A & Flashcards]
+    F --> G[(Supabase Auth & PostgreSQL + Checkpoints)]
+    G --> H[Vite React Frontend + SSE & Polling Fallback]
+    H --> I[Summary, Video Player, Quiz, Flashcards, Notes & RAG Chat]
 ```
 
 ---
@@ -73,9 +75,17 @@ cd ReadInstead
 - Copy `backend/.env.example` to `backend/.env`
 - Fill in your Supabase credentials and Groq API keys.
 
-### 3. Start Development Servers
+### 3. Install & Start Development Servers
 
-You can start both frontend & backend concurrently with a single command from the project root:
+```bash
+# Install frontend workspace dependencies
+npm install --ignore-scripts
+
+# Install backend dependencies (FFmpeg/ffprobe required in PATH for MP4 uploads)
+pip install -r backend/requirements.txt
+```
+
+Start both frontend & backend concurrently from the project root:
 ```bash
 npm run dev
 ```
@@ -89,39 +99,52 @@ npm run frontend
 npm run backend
 ```
 
+---
+
+## 🧪 Testing, Verification & Audit Reports
+
+```bash
+# Full backend unit, security, pipeline, and MP4 integration test suite
+pytest -v backend/tests
+
+# Frontend lint and production build
+npm run lint
+npm run build
+```
+
+- **[Final Audit & Benchmark Report](docs/FINAL_AUDIT_REPORT.md)**: Full engineering audit, FFmpeg/`faster-whisper` multi-duration scaling metrics, pre-LLM YouTube benchmarks (`13m`–`120m`), security checks, and explicit separation of mocked vs. local-real vs. unverified cloud tests.
+- **[Detailed Benchmark Log](backend/benchmarks/BENCHMARK_REPORT.md)**: Stage-wise telemetry and verification scripts (`backend/benchmarks/run_benchmarks.py`, `backend/benchmarks/verify_caching_and_accuracy.py`).
 
 ---
 
 ## ☁️ Live Production Deployment
 
 ### 1. Deploy the Backend (Render / Railway / Fly.io / Docker)
-The FastAPI backend runs the Python processing pipeline, Whisper transcription, Groq LLM streaming, and Supabase vector queries.
+The FastAPI backend runs the Python processing pipeline, Whisper transcription, Groq LLM requests, and Supabase queries as a **single Uvicorn worker** (matching in-memory `VideoJobManager` job deduplication).
 
-#### Option A: Deploy on Render (Recommended & Free)
+#### Option A: Deploy on Render
 1. Push this repository to GitHub.
-2. In [Render Dashboard](https://dashboard.render.com), click **New + ➔ Web Service** and select your repository.
+2. In [Render Dashboard](https://dashboard.render.com), click **New + ➔ Web Service** and select your repository (`render.yaml` is included).
 3. Configure:
    - **Root Directory**: `backend`
    - **Environment**: `Python 3`
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-4. Add the backend environment variables (`GROQ_API_KEYS`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `DATABASE_URL`).
-5. Click **Create Web Service**. Copy your live backend URL (e.g. `https://readinstead-backend.onrender.com`).
+4. Add the backend environment variables (`GROQ_API_KEYS`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `DATABASE_URL`, `CORS_ALLOWED_ORIGINS`).
+5. Verify `/health` (`200`) and `/health/ready` (`200` when DB + Groq are configured, `503` otherwise).
 
 #### Option B: Deploy with Docker / Railway
-A pre-configured [`backend/Dockerfile`](file:///c:/Users/Kartik/Desktop/Project/ReadInstead/backend/Dockerfile) and [`backend/Procfile`](file:///c:/Users/Kartik/Desktop/Project/ReadInstead/backend/Procfile) are included for 1-click Docker and Railway deployments.
+A pre-configured [`backend/Dockerfile`](backend/Dockerfile) and [`backend/Procfile`](backend/Procfile) are included for container and PaaS deployments.
 
 ---
 
 ### 2. Deploy the Frontend (Vercel)
-1. Import the repository into [Vercel](https://vercel.com).
-2. Set the **Root Directory** to `./` or `frontend/` (pre-configured `vercel.json` included).
-3. In **Project Settings ➔ Environment Variables**, add:
-   - `VITE_SUPABASE_URL`: `https://vrlkshomkjhxpnyqhrip.supabase.co`
-   - `VITE_SUPABASE_ANON_KEY`: `sb_publishable_bMQUJqORvjJV7YRcClohfg_x0hlr9Lt`
-   - `VITE_BACKEND_URL`: Your live backend URL from Step 1 (e.g., `https://readinstead-backend.onrender.com`)
-4. Click **Deploy**.
-
+1. Import the repository into [Vercel](https://vercel.com) (`vercel.json` is pre-configured).
+2. In **Project Settings ➔ Environment Variables**, add:
+   - `VITE_SUPABASE_URL`: `https://your-project-id.supabase.co`
+   - `VITE_SUPABASE_ANON_KEY`: `your-supabase-anon-key`
+   - `VITE_BACKEND_URL`: Your live backend URL (e.g., `https://readinstead-backend.onrender.com`)
+3. Click **Deploy**.
 
 ---
 
@@ -129,18 +152,19 @@ A pre-configured [`backend/Dockerfile`](file:///c:/Users/Kartik/Desktop/Project/
 
 ### Frontend (`frontend/.env`)
 ```env
-VITE_SUPABASE_URL=https://your-project.supabase.co
-VITE_SUPABASE_ANON_KEY=sb_publishable_your_key
+VITE_SUPABASE_URL=https://your-project-id.supabase.co
+VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
 VITE_BACKEND_URL=http://localhost:8000
 ```
 
 ### Backend (`backend/.env`)
 ```env
 GROQ_API_KEYS=gsk_key1,gsk_key2
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=sb_secret_your_key
-SUPABASE_ANON_KEY=sb_publishable_your_key
-DATABASE_URL=postgresql://postgres.your-project:password@aws-0-region.pooler.supabase.com:6543/postgres
+SUPABASE_URL=https://your-project-id.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your-supabase-service-role-key
+SUPABASE_ANON_KEY=your-supabase-anon-key
+DATABASE_URL=postgresql://postgres.your-project-id:password@aws-0-region.pooler.supabase.com:6543/postgres
+CORS_ALLOWED_ORIGINS=https://your-frontend.vercel.app,http://localhost:5173
 ```
 
 ---

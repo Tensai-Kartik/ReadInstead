@@ -28,11 +28,13 @@ import { BackendConfigModal } from './components/common/BackendConfigModal';
 import { ProcessedVideo, ProcessingStep, NavTab, LanguageCode, SummaryContent } from './types';
 import {
   processVideoPipeline,
+  resumeYoutubeJobPolling,
   INITIAL_PROCESSING_STEPS,
   fetchUserHistory,
   deleteVideoFromHistory,
   savePersonalNote,
 } from './services/aiService';
+import { extractYouTubeId } from './lib/utils';
 import { ArrowLeft, Download, Sparkles, PlusCircle } from 'lucide-react';
 import { Button } from './components/common/Button';
 import { getApiUrl } from './lib/config';
@@ -111,21 +113,27 @@ const MainAppContent: React.FC = () => {
   useEffect(() => {
     let isMounted = true;
     async function loadHistory() {
+      if (!user?.id) {
+        if (isMounted) {
+          setVideos([]);
+          setSelectedVideo(null);
+        }
+        return;
+      }
       try {
-        const dbVideos = await fetchUserHistory(user?.id);
-        if (isMounted && dbVideos && dbVideos.length > 0) {
+        const dbVideos = await fetchUserHistory(user.id);
+        if (isMounted) {
           setVideos(dbVideos);
           try {
             localStorage.setItem('readinstead_saved_videos', JSON.stringify(dbVideos));
           } catch {}
 
-          // Update selected video with fresh title and channel from database
           setSelectedVideo((prev) => {
             if (prev) {
               const matched = dbVideos.find((v) => v.id === prev.id || v.youtube_url === prev.youtube_url);
               if (matched) return matched;
             }
-            return dbVideos[0];
+            return dbVideos.length > 0 ? dbVideos[0] : null;
           });
         }
       } catch (err) {
@@ -170,8 +178,66 @@ const MainAppContent: React.FC = () => {
   useEffect(() => {
     if (selectedVideo?.id) {
       localStorage.setItem('readinstead_active_video_id', selectedVideo.id);
+    } else {
+      localStorage.removeItem('readinstead_active_video_id');
     }
   }, [selectedVideo]);
+
+  // Resume an interrupted YouTube job automatically if user refreshes mid-processing
+  useEffect(() => {
+    if (!user?.id || isProcessing) return;
+    let cancelled = false;
+    try {
+      const rawInflight = localStorage.getItem('readinstead_inflight_yt');
+      if (!rawInflight) return;
+      const parsed = JSON.parse(rawInflight);
+      if (!parsed?.youtubeId || (Date.now() - (parsed.startedAt || 0)) > 2 * 60 * 60 * 1000) {
+        localStorage.removeItem('readinstead_inflight_yt');
+        return;
+      }
+      setIsProcessing(true);
+      setIsUploadingNew(true);
+      setProcessingError(null);
+      resumeYoutubeJobPolling(
+        parsed.youtubeId,
+        parsed.url || `https://www.youtube.com/watch?v=${parsed.youtubeId}`,
+        (steps, pct) => {
+          if (!cancelled) {
+            setProcessingSteps(steps);
+            setProcessingPercentage(pct);
+          }
+        },
+        user.id
+      )
+        .then((resumed) => {
+          localStorage.removeItem('readinstead_inflight_yt');
+          if (cancelled || !resumed) return;
+          const videoWithOrig = { ...resumed, original_summary: resumed.summary };
+          setVideos((prev) => {
+            const updated = [videoWithOrig, ...prev.filter((v) => v.id !== videoWithOrig.id)];
+            try {
+              localStorage.setItem('readinstead_saved_videos', JSON.stringify(updated));
+            } catch {}
+            return updated;
+          });
+          setSelectedVideo(videoWithOrig);
+          setIsUploadingNew(false);
+          setIsProcessing(false);
+          setActiveTab('new_video');
+        })
+        .catch(() => {
+          localStorage.removeItem('readinstead_inflight_yt');
+          if (!cancelled) {
+            setIsProcessing(false);
+          }
+        });
+    } catch {
+      localStorage.removeItem('readinstead_inflight_yt');
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
 
   useEffect(() => {
     if (activeTab) {
@@ -210,12 +276,20 @@ const MainAppContent: React.FC = () => {
     setProcessingSteps(JSON.parse(JSON.stringify(INITIAL_PROCESSING_STEPS)));
     setProcessingError(null);
 
+    const ytId = typeof urlOrFile === 'string' ? extractYouTubeId(urlOrFile) : null;
+    if (ytId && typeof urlOrFile === 'string') {
+      try {
+        localStorage.setItem('readinstead_inflight_yt', JSON.stringify({ youtubeId: ytId, url: urlOrFile, startedAt: Date.now() }));
+      } catch {}
+    }
+
     try {
       const newVideo = await processVideoPipeline(urlOrFile, (steps, percentage) => {
         setProcessingSteps(steps);
         setProcessingPercentage(percentage);
-      });
+      }, user?.id);
 
+      localStorage.removeItem('readinstead_inflight_yt');
       const videoWithOrig = {
         ...newVideo,
         original_summary: newVideo.summary,
@@ -234,6 +308,7 @@ const MainAppContent: React.FC = () => {
       setIsProcessing(false);
       setActiveTab('new_video');
     } catch (err: any) {
+      localStorage.removeItem('readinstead_inflight_yt');
       console.error('Video processing failed:', err);
       setProcessingError(err.message || 'An error occurred while processing the video.');
     }
@@ -266,7 +341,7 @@ const MainAppContent: React.FC = () => {
   };
 
   const handleDeleteVideo = (videoId: string) => {
-    deleteVideoFromHistory(videoId).catch((e) => console.warn('Delete video error:', e));
+    deleteVideoFromHistory(videoId, user?.id).catch((e) => console.warn('Delete video error:', e));
     setVideos((prev) => {
       const updated = prev.filter((v) => v.id !== videoId);
       try {
@@ -495,6 +570,7 @@ const MainAppContent: React.FC = () => {
                       onClose={() => setIsQuizModalOpen(false)}
                       videoTitle={selectedVideo.title}
                       videoId={selectedVideo.id}
+                      userId={user?.id}
                       questions={selectedVideo.questions}
                     />
 

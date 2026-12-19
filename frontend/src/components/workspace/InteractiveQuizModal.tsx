@@ -18,12 +18,14 @@ import { Question, QuestionDifficulty } from '../../types';
 import { Button } from '../common/Button';
 import { Badge } from '../common/Badge';
 import { getApiUrl } from '../../lib/config';
+import { supabase, isSupabaseConfigured } from '../../lib/supabase';
 
 export interface InteractiveQuizModalProps {
   isOpen: boolean;
   onClose: () => void;
   videoTitle: string;
   videoId: string;
+  userId?: string;
   questions: Question[];
 }
 
@@ -32,6 +34,7 @@ export const InteractiveQuizModal: React.FC<InteractiveQuizModalProps> = ({
   onClose,
   videoTitle,
   videoId,
+  userId,
   questions,
 }) => {
   const [selectedDifficulty, setSelectedDifficulty] = useState<string>('All');
@@ -128,22 +131,34 @@ export const InteractiveQuizModal: React.FC<InteractiveQuizModalProps> = ({
         });
       }
 
-      // Persist to backend API
-      try {
-        fetch(getApiUrl('/api/quiz-attempt'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            video_id: videoId,
-            score: correctCount,
-            total_questions: totalQ,
-            accuracy,
-            difficulty: selectedDifficulty,
-            answers_json: userAnswers,
-          }),
-        }).catch((err) => console.log('Quiz attempt persistence note:', err));
-      } catch (e) {
-        // silent fallback
+      // Persist to backend API (scoped to userId)
+      if (userId) {
+        (async () => {
+          try {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (isSupabaseConfigured()) {
+              const { data: { session } } = await supabase.auth.getSession();
+              if (session?.access_token) {
+                headers['Authorization'] = `Bearer ${session.access_token}`;
+              }
+            }
+            await fetch(getApiUrl('/api/quiz-attempt'), {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                video_id: videoId,
+                user_id: userId,
+                score: correctCount,
+                total_questions: totalQ,
+                accuracy,
+                difficulty: selectedDifficulty,
+                answers_json: userAnswers,
+              }),
+            });
+          } catch (err) {
+            console.log('Quiz attempt persistence note:', err);
+          }
+        })();
       }
     }
   };

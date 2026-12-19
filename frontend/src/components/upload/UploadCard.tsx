@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { motion } from 'framer-motion';
-import { Video, Upload, Link as LinkIcon, FileVideo, Sparkles, ArrowRight, Cloud, AlertCircle } from 'lucide-react';
+import { Video, Upload, Link as LinkIcon, FileVideo, Sparkles, ArrowRight, AlertCircle } from 'lucide-react';
 import { Card } from '../common/Card';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
@@ -23,6 +22,29 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
   const isLive = isLiveProduction();
   const configured = isBackendConfigured();
   const [urlError, setUrlError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+
+  const MAX_UPLOAD_MB = 50;
+  const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.mp3', '.wav', '.m4a', '.ogg', '.flac'];
+
+  const validateSelectedFile = (file: File): boolean => {
+    const lowerName = file.name.toLowerCase();
+    const hasAllowedExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+    if (!hasAllowedExt) {
+      setFileError(`Unsupported file format. Allowed: ${ALLOWED_EXTENSIONS.join(', ')}`);
+      return false;
+    }
+    if (file.size === 0) {
+      setFileError('Selected file is empty (0 bytes).');
+      return false;
+    }
+    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+      setFileError(`File size (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds the ${MAX_UPLOAD_MB}MB upload limit.`);
+      return false;
+    }
+    setFileError(null);
+    return true;
+  };
 
   const handleYoutubeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,18 +75,27 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
     setDragActive(false);
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       const file = e.dataTransfer.files[0];
-      setSelectedFile(file);
+      if (validateSelectedFile(file)) {
+        setSelectedFile(file);
+      } else {
+        setSelectedFile(null);
+      }
     }
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
-      setSelectedFile(e.target.files[0]);
+      const file = e.target.files[0];
+      if (validateSelectedFile(file)) {
+        setSelectedFile(file);
+      } else {
+        setSelectedFile(null);
+      }
     }
   };
 
   const handleFileSubmit = () => {
-    if (selectedFile) {
+    if (selectedFile && validateSelectedFile(selectedFile)) {
       onStartProcessing(selectedFile);
     }
   };
@@ -204,11 +235,17 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
                   Drag and drop your MP4 video here
                 </p>
                 <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                  Supports MP4, MKV, WebM up to 500MB
+                  Supports MP4, MKV, WebM, MOV, MP3, WAV up to 50MB
                 </p>
               </div>
             )}
           </div>
+
+          {fileError && (
+            <p className="text-xs text-red-500 dark:text-red-400 font-medium px-1">
+              {fileError}
+            </p>
+          )}
 
           {selectedFile && (
             <Button

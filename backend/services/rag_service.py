@@ -367,58 +367,137 @@ class RAGService:
     @staticmethod
     def chunk_transcript(
         transcript_text: str,
-        video_duration_seconds: int = 1500
+        video_duration_seconds: int = 0
     ) -> List[Dict[str, Any]]:
         """
-        Chunks transcript text into semantic windows (approx 180-200 words each).
-        Extracts real embedded timestamp markers [MM:SS] when available, or calculates
-        based on real video duration.
+        Chunks transcript text into semantic windows (~180 words each) while strictly
+        preserving original embedded timestamps and chronological chunk ordering
+        (0 <= start_seconds <= end_seconds).
         """
         if not transcript_text or not transcript_text.strip():
             return []
 
-        has_embedded_timestamps = bool(re.search(r'\[\d{1,2}:\d{2}(?::\d{2})?\]', transcript_text))
+        ts_pattern = re.compile(r'\[(?:(\d+):)?(\d{1,2}):(\d{2})\]')
+        matches = list(ts_pattern.finditer(transcript_text))
+        chunk_word_limit = 180
+        dur_sec = max(0, int(video_duration_seconds or 0))
+
+        if matches:
+            segments: List[Dict[str, Any]] = []
+            # Preserve any leading text before the first timestamp at 0s
+            if matches[0].start() > 0:
+                lead = transcript_text[:matches[0].start()].strip()
+                if lead:
+                    segments.append({"start_seconds": 0, "text": lead, "words": lead.split()})
+
+            for idx, m in enumerate(matches):
+                start_char = m.start()
+                end_char = matches[idx + 1].start() if idx + 1 < len(matches) else len(transcript_text)
+                block = transcript_text[start_char:end_char].strip()
+                if not block:
+                    continue
+                h = int(m.group(1) or 0)
+                mins = int(m.group(2) or 0)
+                secs = int(m.group(3) or 0)
+                sec = h * 3600 + mins * 60 + secs
+                segments.append({"start_seconds": sec, "text": block, "words": block.split()})
+
+            if not segments:
+                return []
+
+            raw_groups: List[Dict[str, Any]] = []
+            cur_segs: List[Dict[str, Any]] = []
+            cur_words = 0
+
+            for seg in segments:
+                seg_words = len(seg["words"])
+                if cur_words + seg_words > chunk_word_limit and cur_segs:
+                    raw_groups.append({
+                        "start_seconds": cur_segs[0]["start_seconds"],
+                        "last_seg_seconds": cur_segs[-1]["start_seconds"],
+                        "content": " ".join(s["text"] for s in cur_segs),
+                        "words": [w for s in cur_segs for w in s["words"]],
+                    })
+                    cur_segs = []
+                    cur_words = 0
+
+                # Handle unusually long single segment exceeding limit
+                if seg_words > chunk_word_limit and not cur_segs:
+                    w_list = seg["words"]
+                    for j in range(0, len(w_list), chunk_word_limit):
+                        sub_words = w_list[j:j + chunk_word_limit]
+                        raw_groups.append({
+                            "start_seconds": seg["start_seconds"],
+                            "last_seg_seconds": seg["start_seconds"],
+                            "content": " ".join(sub_words),
+                            "words": sub_words,
+                        })
+                    continue
+
+                cur_segs.append(seg)
+                cur_words += seg_words
+
+            if cur_segs:
+                raw_groups.append({
+                    "start_seconds": cur_segs[0]["start_seconds"],
+                    "last_seg_seconds": cur_segs[-1]["start_seconds"],
+                    "content": " ".join(s["text"] for s in cur_segs),
+                    "words": [w for s in cur_segs for w in s["words"]],
+                })
+
+            chunks: List[Dict[str, Any]] = []
+            prev_start = 0
+            for idx, grp in enumerate(raw_groups):
+                start_sec = max(prev_start, grp["start_seconds"])
+                prev_start = start_sec
+
+                if idx + 1 < len(raw_groups):
+                    next_start = max(start_sec, raw_groups[idx + 1]["start_seconds"])
+                    end_sec = max(start_sec, grp["last_seg_seconds"], next_start)
+                else:
+                    end_sec = max(start_sec, grp["last_seg_seconds"], dur_sec)
+                    if end_sec == start_sec:
+                        end_sec = start_sec + 5
+
+                clean_words = [re.sub(r'[^\w]', '', w).lower() for w in grp["words"]]
+                keywords = list(dict.fromkeys(w for w in clean_words if len(w) > 3))
+
+                chunks.append({
+                    "sequence_number": idx,
+                    "chunk_index": idx,
+                    "start_seconds": start_sec,
+                    "end_seconds": end_sec,
+                    "start_time": TemporalParser.format_seconds(start_sec),
+                    "end_time": TemporalParser.format_seconds(end_sec),
+                    "content": grp["content"],
+                    "keywords": keywords[:15]
+                })
+            return chunks
+
+        # Plain text fallback (no embedded timestamps)
         words = transcript_text.split()
         if not words:
             return []
 
-        chunk_size = 180
         total_words = len(words)
         chunks = []
+        effective_dur = dur_sec if dur_sec > 0 else max(1, total_words // 2)
 
-        for i in range(0, total_words, chunk_size):
-            chunk_words = words[i:i + chunk_size]
+        for i in range(0, total_words, chunk_word_limit):
+            chunk_words = words[i:i + chunk_word_limit]
             chunk_content = " ".join(chunk_words)
-
-            start_sec = None
-            start_time_str = None
-
-            if has_embedded_timestamps:
-                ts_match = re.search(r'\[(?:(\d+):)?(\d{1,2}):(\d{2})\]', chunk_content)
-                if ts_match:
-                    h = int(ts_match.group(1) or 0)
-                    m = int(ts_match.group(2) or 0)
-                    s = int(ts_match.group(3) or 0)
-                    start_sec = h * 3600 + m * 60 + s
-                    start_time_str = TemporalParser.format_seconds(start_sec)
-
-            if start_sec is None:
-                start_ratio = i / total_words
-                start_sec = int(start_ratio * video_duration_seconds)
-                start_time_str = TemporalParser.format_seconds(start_sec)
-
-            end_ratio = min((i + chunk_size) / total_words, 1.0)
-            end_sec = int(end_ratio * video_duration_seconds)
+            start_sec = int((i / total_words) * effective_dur)
+            end_sec = max(start_sec, int((min(i + chunk_word_limit, total_words) / total_words) * effective_dur))
 
             clean_words = [re.sub(r'[^\w]', '', w).lower() for w in chunk_words]
-            keywords = list(set([w for w in clean_words if len(w) > 3]))
+            keywords = list(dict.fromkeys(w for w in clean_words if len(w) > 3))
 
             chunks.append({
                 "sequence_number": len(chunks),
                 "chunk_index": len(chunks),
                 "start_seconds": start_sec,
                 "end_seconds": end_sec,
-                "start_time": start_time_str,
+                "start_time": TemporalParser.format_seconds(start_sec),
                 "end_time": TemporalParser.format_seconds(end_sec),
                 "content": chunk_content,
                 "keywords": keywords[:15]
@@ -513,34 +592,29 @@ class RAGService:
         """
         from openai import AsyncOpenAI
 
-        # Video metadata extraction
+        # Video metadata extraction (no hardcoded 25:00 / 1500 / 765 fallbacks)
         meta = video_metadata or {}
         duration_formatted = meta.get("duration")
-        duration_seconds = meta.get("duration_seconds")
-        
-        # If duration string is available and not default 25:00, parse exact seconds
-        if duration_formatted and duration_formatted not in ["25:00", "00:00"]:
+        duration_seconds = int(meta.get("duration_seconds") or 0)
+
+        if duration_seconds <= 0 and duration_formatted and duration_formatted != "00:00":
             parsed_dur_sec = TemporalParser.parse_time_token_to_seconds(duration_formatted)
             if parsed_dur_sec and parsed_dur_sec > 0:
                 duration_seconds = parsed_dur_sec
-        elif chunks and chunks[-1].get("end_seconds"):
-            duration_seconds = chunks[-1].get("end_seconds")
-            duration_formatted = TemporalParser.format_seconds(duration_seconds)
-        elif not duration_seconds or duration_seconds == 1500:
-            if chunks:
-                duration_seconds = chunks[-1].get("end_seconds", 765)
-            else:
-                duration_seconds = 765
-            duration_formatted = TemporalParser.format_seconds(duration_seconds)
-        
-        if not duration_formatted:
+
+        if duration_seconds <= 0 and chunks:
+            last_end = int(chunks[-1].get("end_seconds") or 0)
+            if last_end > 0:
+                duration_seconds = last_end
+
+        if not duration_formatted or duration_formatted == "00:00":
             duration_formatted = TemporalParser.format_seconds(duration_seconds)
 
         channel_name = meta.get("channel") or "Educational Channel"
         processed_at = meta.get("processed_at") or "Recently"
 
         # 1. Classify Query Intent
-        classification = QueryIntentRouter.classify_intent(query, duration_seconds)
+        classification = QueryIntentRouter.classify_intent(query, max(60, duration_seconds))
         intent = classification.get("intent", "SEMANTIC")
         logger.info(f"[RAG ROUTER] Query: '{query}' -> Detected Intent: {intent} (Duration: {duration_seconds}s)")
 
@@ -549,15 +623,19 @@ class RAGService:
         # =========================================================================
         if intent == "METADATA":
             subtype = classification.get("subtype", "duration")
-            human_dur = TemporalParser.format_duration_human(duration_seconds)
-            
+            human_dur = TemporalParser.format_duration_human(duration_seconds) if duration_seconds > 0 else "Unavailable"
+
             if subtype == "duration":
-                answer = f"The duration of this video (**\"{video_title}\"**) is **{duration_formatted}** ({human_dur})."
+                if duration_seconds <= 0:
+                    answer = f"Duration metadata is not available for **\"{video_title}\"**."
+                else:
+                    answer = f"The duration of this video (**\"{video_title}\"**) is **{duration_formatted}** ({human_dur})."
             else:
+                dur_line = f"{duration_formatted} ({human_dur})" if duration_seconds > 0 else "Unavailable"
                 answer = (
                     f"**Video Metadata:**\n\n"
                     f"- **Title:** {video_title}\n"
-                    f"- **Duration:** {duration_formatted} ({human_dur})\n"
+                    f"- **Duration:** {dur_line}\n"
                     f"- **Channel / Creator:** {channel_name}\n"
                     f"- **Processed Date:** {processed_at}"
                 )
@@ -710,10 +788,21 @@ class RAGService:
                 "retrieval_method": retrieval_method
             })
 
-        retrieved_context = "\n\n".join(context_blocks)
+        # Trim retrieved context blocks to stay well under Groq MAX_REQUEST_INPUT_TOKENS (5500)
+        from services.groq_service import RateLimitedGroqClient, TokenManager
+
+        bounded_blocks: List[str] = []
+        used_tokens = 0
+        for blk in context_blocks:
+            blk_tokens = TokenManager.estimate_tokens(blk)
+            if bounded_blocks and used_tokens + blk_tokens > 4400:
+                break
+            bounded_blocks.append(blk)
+            used_tokens += blk_tokens
+        retrieved_context = "\n\n".join(bounded_blocks)
 
         # =========================================================================
-        # 6. LLM SYNTHESIS (openai/gpt-oss-120b with Bounded Temporal Context)
+        # 6. LLM SYNTHESIS (RateLimitedGroqClient with Bounded Temporal Context)
         # =========================================================================
         prompt = f"""
         You are the AI Video Assistant for '{video_title}'.
@@ -740,43 +829,33 @@ class RAGService:
                 "debug_info": {"intent": intent, "retrieval_method": retrieval_method, "chunks_retrieved": len(retrieved_chunks)}
             }
 
-        candidate_models = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "groq/compound-mini", "groq/compound"]
-        attempts = 0
-        max_attempts = len(pool_manager.keys)
-
-        while attempts < max_attempts:
-            attempts += 1
-            api_key = await pool_manager.get_next_key()
-            if not api_key:
-                continue
-
-            for model_id in candidate_models:
-                try:
-                    client = AsyncOpenAI(
-                        base_url="https://api.groq.com/openai/v1",
-                        api_key=api_key
-                    )
-                    response = await client.chat.completions.create(
-                        model=model_id,
-                        messages=[
-                            {"role": "system", "content": "You are a precise educational video assistant providing grounded answers with exact timestamp citations."},
-                            {"role": "user", "content": prompt}
-                        ]
-                    )
-                    content = response.choices[0].message.content
-                    if content:
-                        return {
-                            "answer": content,
-                            "sources": sources[:4],
-                            "debug_info": {
-                                "intent": intent,
-                                "retrieval_method": retrieval_method,
-                                "chunks_retrieved": len(retrieved_chunks),
-                                "model_used": model_id
-                            }
-                        }
-                except Exception as e:
-                    logger.warning(f"Groq RAG call failed with model {model_id}: {e}")
+        client = RateLimitedGroqClient(pool_manager)
+        try:
+            content, model_id = await client.execute_text_request(
+                messages=[
+                    {"role": "system", "content": "You are a precise educational video assistant providing grounded answers with exact timestamp citations."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+                max_completion_tokens=1000,
+                candidate_models=["openai/gpt-oss-20b", "openai/gpt-oss-120b", "groq/compound-mini", "groq/compound"],
+                stage="rag_chat",
+            )
+            if content:
+                return {
+                    "answer": content,
+                    "sources": sources[:4],
+                    "debug_info": {
+                        "intent": intent,
+                        "retrieval_method": retrieval_method,
+                        "chunks_retrieved": len(retrieved_chunks),
+                        "model_used": model_id,
+                    },
+                }
+        except Exception as e:
+            logger.warning(f"Groq RAG call failed: {e}")
+        finally:
+            await client.aclose()
 
         top_src = sources[0] if sources else {}
         return {

@@ -176,19 +176,25 @@ BEGIN
   END IF;
 
   -- Notes Policy
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Users can manage their own notes' AND tablename = 'notes') THEN
-    CREATE POLICY "Users can manage their own notes" ON public.notes FOR ALL USING (auth.uid() = user_id);
-  END IF;
+  DROP POLICY IF EXISTS "Users can manage their own notes" ON public.notes;
+  CREATE POLICY "Users can manage their own notes"
+    ON public.notes FOR ALL
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
 
   -- History Policy
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Users can manage their own history' AND tablename = 'history') THEN
-    CREATE POLICY "Users can manage their own history" ON public.history FOR ALL USING (auth.uid() = user_id);
-  END IF;
+  DROP POLICY IF EXISTS "Users can manage their own history" ON public.history;
+  CREATE POLICY "Users can manage their own history"
+    ON public.history FOR ALL
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
 
   -- Profiles Policy
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Users can manage their own profile' AND tablename = 'profiles') THEN
-    CREATE POLICY "Users can manage their own profile" ON public.profiles FOR ALL USING (auth.uid() = id);
-  END IF;
+  DROP POLICY IF EXISTS "Users can manage their own profile" ON public.profiles;
+  CREATE POLICY "Users can manage their own profile"
+    ON public.profiles FOR ALL
+    USING (auth.uid() = id)
+    WITH CHECK (auth.uid() = id);
 END $$;
 
 -- 9. QUIZ ATTEMPTS TABLE
@@ -244,6 +250,8 @@ CREATE TABLE IF NOT EXISTS public.chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_video_id ON public.chat_messages(video_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_user_video ON public.chat_messages(user_id, video_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notes_user_video ON public.notes(user_id, video_id);
 
 -- Row Level Security for New Tables
 ALTER TABLE public.quiz_attempts ENABLE ROW LEVEL SECURITY;
@@ -261,13 +269,17 @@ BEGIN
     CREATE POLICY "Public translations are viewable by everyone" ON public.translations FOR SELECT USING (true);
   END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Users can manage their own quiz_attempts' AND tablename = 'quiz_attempts') THEN
-    CREATE POLICY "Users can manage their own quiz_attempts" ON public.quiz_attempts FOR ALL USING (true);
-  END IF;
+  DROP POLICY IF EXISTS "Users can manage their own quiz_attempts" ON public.quiz_attempts;
+  CREATE POLICY "Users can manage their own quiz_attempts"
+    ON public.quiz_attempts FOR ALL
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
 
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Users can manage their own chat_messages' AND tablename = 'chat_messages') THEN
-    CREATE POLICY "Users can manage their own chat_messages" ON public.chat_messages FOR ALL USING (true);
-  END IF;
+  DROP POLICY IF EXISTS "Users can manage their own chat_messages" ON public.chat_messages;
+  CREATE POLICY "Users can manage their own chat_messages"
+    ON public.chat_messages FOR ALL
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
 END $$;
 
 -- 13. VIDEO CHUNKS TABLE (Token-Aware Hierarchical Knowledge & Temporal RAG Store)

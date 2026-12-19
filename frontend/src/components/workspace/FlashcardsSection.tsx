@@ -34,24 +34,22 @@ export const FlashcardsSection: React.FC<FlashcardsSectionProps> = ({ flashcards
     setIsFlipped(false);
   }, [initialCards]);
 
-  if (!cards || cards.length === 0) {
-    return null;
-  }
-
-  const currentCard = cards[currentIndex];
+  const currentCard = cards && cards.length > 0 ? cards[currentIndex] : undefined;
 
   const handleNext = () => {
+    if (!cards || cards.length === 0) return;
     setIsFlipped(false);
     setCurrentIndex((prev) => (prev + 1) % cards.length);
   };
 
   const handlePrev = () => {
+    if (!cards || cards.length === 0) return;
     setIsFlipped(false);
     setCurrentIndex((prev) => (prev - 1 + cards.length) % cards.length);
   };
 
   const handleFlip = () => {
-    setIsFlipped(!isFlipped);
+    setIsFlipped((prev) => !prev);
   };
 
   const handleMarkKnown = () => {
@@ -99,8 +97,12 @@ export const FlashcardsSection: React.FC<FlashcardsSectionProps> = ({ flashcards
     setReviewIds(new Set());
   };
 
-  // Keyboard navigation support
+  // Keyboard navigation support (must be declared before any early return)
   useEffect(() => {
+    if (!cards || cards.length === 0) {
+      return;
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
       // Prevent key listeners when user is typing in inputs or textareas
       if (
@@ -127,6 +129,10 @@ export const FlashcardsSection: React.FC<FlashcardsSectionProps> = ({ flashcards
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [currentIndex, isFlipped, cards.length, currentCard?.id]);
+
+  if (!cards || cards.length === 0 || !currentCard) {
+    return null;
+  }
 
   const masteredCount = masteredIds.size;
   const reviewCount = reviewIds.size;

@@ -1,6 +1,142 @@
 import { ProcessedVideo, ProcessingStep, RAGChatMessage, RAGSource } from '../types';
 import { extractYouTubeId } from '../lib/utils';
 import { getApiUrl, getBackendUrl, isBackendConfigured, isLiveProduction } from '../lib/config';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  if (!isSupabaseConfigured()) return {};
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      return { Authorization: `Bearer ${session.access_token}` };
+    }
+  } catch {}
+  return {};
+}
+
+async function pollVideoStatusUntilComplete(
+  youtubeId: string,
+  steps: ProcessingStep[],
+  onProgress?: (steps: ProcessingStep[], overallPercentage: number) => void,
+  userId?: string,
+  maxAttempts: number = 15
+): Promise<any | null> {
+  const authHeaders = await getAuthHeaders();
+  const statusBase = getApiUrl(`/api/video-status/${encodeURIComponent(youtubeId)}`);
+  const statusUrl = userId ? `${statusBase}?user_id=${encodeURIComponent(userId)}` : statusBase;
+  steps[4].status = 'in_progress';
+  steps[4].description = 'Checking backend processing status...';
+  if (onProgress) onProgress([...steps], 72);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    await new Promise((r) => setTimeout(r, attempt === 0 ? 500 : 2500));
+    try {
+      const pollRes = await fetch(statusUrl, { headers: { ...authHeaders } });
+      if (!pollRes.ok) continue;
+      const pollJson = await pollRes.json();
+      if (pollJson.status === 'completed' && pollJson.payload) {
+        steps.forEach((s) => (s.status = 'completed'));
+        if (onProgress) onProgress([...steps], 100);
+        return pollJson.payload;
+      }
+      if (pollJson.status === 'failed') {
+        throw new Error(pollJson.error || 'Background video processing failed.');
+      }
+      if (typeof pollJson.completed_chunks === 'number' && pollJson.total_chunks > 0) {
+        const pct = Math.min(92, 60 + Math.round((pollJson.completed_chunks / pollJson.total_chunks) * 30));
+        steps[4].description = `Resuming chunk processing (${pollJson.completed_chunks}/${pollJson.total_chunks})...`;
+        if (onProgress) onProgress([...steps], pct);
+      }
+    } catch (pollErr: any) {
+      if (pollErr?.message?.includes('Background video processing failed')) {
+        throw pollErr;
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeProcessedPayload(
+  finalData: any,
+  fallbackVideoId: string,
+  fallbackTitle: string,
+  youtubeUrl: string,
+  userId?: string
+): ProcessedVideo {
+  const questionsWithDefaults = (finalData.questions || []).map((q: any, i: number) => ({
+    id: q.id || `q_${i}_${Date.now()}`,
+    video_id: finalData.video?.id || fallbackVideoId,
+    question_text: q.question_text || q.question || '',
+    question_type: q.question_type || 'MCQs',
+    difficulty: q.difficulty || 'Medium',
+    options: Array.isArray(q.options) && q.options.length > 0 ? q.options : ['True', 'False'],
+    correct_answer: q.correct_answer || (q.options ? q.options[0] : 'True'),
+    explanation: q.explanation || 'See relevant video section for conceptual grounding.',
+    start_seconds: q.start_seconds !== undefined ? q.start_seconds : (q.seconds !== undefined ? q.seconds : 0),
+    end_seconds: q.end_seconds,
+    timestamp: q.timestamp || '00:00',
+  }));
+
+  const flashcardsWithDefaults = (finalData.flashcards || []).map((f: any, i: number) => ({
+    id: f.id || `fc_${i}_${Date.now()}`,
+    video_id: finalData.video?.id || fallbackVideoId,
+    front: f.front || f.term || 'Concept Key',
+    back: f.back || f.definition || 'Detailed explanation',
+    mastery_level: 'new' as const,
+    start_seconds: f.start_seconds !== undefined ? f.start_seconds : (f.seconds !== undefined ? f.seconds : 0),
+    end_seconds: f.end_seconds,
+    timestamp: f.timestamp || '00:00',
+  }));
+
+  const normalizedTimeline = (finalData.summary?.chapter_timeline || []).map((chap: any) => ({
+    time: chap.time || chap.timestamp || '00:00',
+    seconds: chap.seconds !== undefined ? chap.seconds : 0,
+    title: chap.title || 'Chapter Section',
+    description: chap.description || chap.notes || '',
+  }));
+
+  const finalSummary = {
+    executive_summary: finalData.summary?.executive_summary || '',
+    tldr: finalData.summary?.tldr || '',
+    detailed_notes: finalData.summary?.detailed_notes || [],
+    key_takeaways: finalData.summary?.key_takeaways || [],
+    important_concepts: finalData.summary?.important_concepts || [],
+    chapter_timeline: normalizedTimeline,
+  };
+
+  return {
+    id: finalData.video?.id || fallbackVideoId,
+    user_id: userId,
+    title: finalData.video?.title || fallbackTitle,
+    youtube_url: youtubeUrl,
+    embed_url: finalData.video?.embed_url || '',
+    duration: finalData.video?.duration || '00:00',
+    duration_seconds: finalData.video?.duration_seconds || 0,
+    channel: finalData.video?.channel || 'Educational Masterclass',
+    thumbnail_url: finalData.video?.thumbnail_url || 'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=800&auto=format&fit=crop&q=60',
+    processed_at: finalData.video?.processed_at || new Date().toISOString(),
+    summary: finalSummary,
+    original_summary: JSON.parse(JSON.stringify(finalSummary)),
+    translations: {},
+    questions: questionsWithDefaults,
+    flashcards: flashcardsWithDefaults,
+    personal_note: finalData.video?.personal_note || '',
+    completion_percentage: finalData.video?.completion_percentage || 0,
+  };
+}
+
+export async function resumeYoutubeJobPolling(
+  youtubeId: string,
+  youtubeUrl: string,
+  onProgress?: (steps: ProcessingStep[], overallPercentage: number) => void,
+  userId?: string
+): Promise<ProcessedVideo | null> {
+  const steps: ProcessingStep[] = JSON.parse(JSON.stringify(INITIAL_PROCESSING_STEPS));
+  for (let i = 0; i < 4; i++) steps[i].status = 'completed';
+  const payload = await pollVideoStatusUntilComplete(youtubeId, steps, onProgress, userId, 24);
+  if (!payload) return null;
+  return normalizeProcessedPayload(payload, youtubeId, 'Educational Video', youtubeUrl, userId);
+}
 
 export const INITIAL_PROCESSING_STEPS: ProcessingStep[] = [
   { id: 1, label: 'Downloading Video', description: 'Retrieving media payload & metadata', status: 'pending' },
@@ -39,18 +175,20 @@ export async function processVideoPipeline(
   let response: Response;
 
   try {
+    const authHeaders = await getAuthHeaders();
     if (isFile) {
       const formData = new FormData();
       formData.append('file', urlOrFile);
       if (userId) formData.append('user_id', userId);
       response = await fetch(streamEndpoint, {
         method: 'POST',
+        headers: { ...authHeaders },
         body: formData,
       });
     } else {
       response = await fetch(streamEndpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           url: urlOrTitle,
           user_id: userId,
@@ -103,6 +241,8 @@ export async function processVideoPipeline(
   const decoder = new TextDecoder();
   let buffer = '';
   let finalData: any = null;
+  let explicitBackendError = false;
+  let streamProgressed = false;
 
   try {
     while (true) {
@@ -129,6 +269,7 @@ export async function processVideoPipeline(
         }
 
         if (event.type === 'progress') {
+          streamProgressed = true;
           const stepIndex = steps.findIndex((s) => s.id === event.step_id);
           if (stepIndex !== -1) {
             if (event.status === 'in_progress' || event.status === 'completed') {
@@ -149,6 +290,7 @@ export async function processVideoPipeline(
           steps.forEach((s) => (s.status = 'completed'));
           if (onProgress) onProgress([...steps], 100);
         } else if (event.type === 'error') {
+          explicitBackendError = true;
           const stepIndex = steps.findIndex((s) => s.id === event.step_id);
           if (stepIndex !== -1) {
             steps[stepIndex].status = 'error';
@@ -160,77 +302,24 @@ export async function processVideoPipeline(
       }
     }
   } catch (streamErr: any) {
-    steps.forEach((s) => {
-      if (s.status === 'in_progress') {
-        s.status = 'error';
-        s.description = streamErr.message || 'Stream processing disconnected';
-      }
-    });
-    if (onProgress) onProgress([...steps], 0);
-    throw streamErr;
+    if (!explicitBackendError && !isFile && youtubeId && streamProgressed) {
+      finalData = await pollVideoStatusUntilComplete(youtubeId, steps, onProgress, userId, 15);
+    }
+
+    if (!finalData) {
+      steps.forEach((s) => {
+        if (s.status === 'in_progress') {
+          s.status = 'error';
+          s.description = streamErr.message || 'Stream processing disconnected';
+        }
+      });
+      if (onProgress) onProgress([...steps], 0);
+      throw streamErr;
+    }
   }
 
   if (finalData) {
-    const questionsWithDefaults = (finalData.questions || []).map((q: any, i: number) => ({
-      id: q.id || `q_${i}_${Date.now()}`,
-      video_id: finalData.video?.id || videoId,
-      question_text: q.question_text || q.question || '',
-      question_type: q.question_type || 'MCQs',
-      difficulty: q.difficulty || 'Medium',
-      options: Array.isArray(q.options) && q.options.length > 0 ? q.options : ['True', 'False'],
-      correct_answer: q.correct_answer || (q.options ? q.options[0] : 'True'),
-      explanation: q.explanation || 'See relevant video section for conceptual grounding.',
-      start_seconds: q.start_seconds !== undefined ? q.start_seconds : (q.seconds !== undefined ? q.seconds : 0),
-      end_seconds: q.end_seconds,
-      timestamp: q.timestamp || '00:00',
-    }));
-
-    const flashcardsWithDefaults = (finalData.flashcards || []).map((f: any, i: number) => ({
-      id: f.id || `fc_${i}_${Date.now()}`,
-      video_id: finalData.video?.id || videoId,
-      front: f.front || f.term || 'Concept Key',
-      back: f.back || f.definition || 'Detailed explanation',
-      mastery_level: 'new' as const,
-      start_seconds: f.start_seconds !== undefined ? f.start_seconds : (f.seconds !== undefined ? f.seconds : 0),
-      end_seconds: f.end_seconds,
-      timestamp: f.timestamp || '00:00',
-    }));
-
-    const normalizedTimeline = (finalData.summary?.chapter_timeline || []).map((chap: any) => ({
-      time: chap.time || chap.timestamp || '00:00',
-      seconds: chap.seconds !== undefined ? chap.seconds : 0,
-      title: chap.title || 'Chapter Section',
-      description: chap.description || chap.notes || '',
-    }));
-
-    const finalSummary = {
-      executive_summary: finalData.summary?.executive_summary || '',
-      tldr: finalData.summary?.tldr || '',
-      detailed_notes: finalData.summary?.detailed_notes || [],
-      key_takeaways: finalData.summary?.key_takeaways || [],
-      important_concepts: finalData.summary?.important_concepts || [],
-      chapter_timeline: normalizedTimeline,
-    };
-
-    return {
-      id: finalData.video?.id || videoId,
-      user_id: userId,
-      title: finalData.video?.title || videoTitle,
-      youtube_url: isUrl ? urlOrTitle : '',
-      embed_url: finalData.video?.embed_url || '',
-      duration: finalData.video?.duration || '15:00',
-      duration_seconds: finalData.video?.duration_seconds || 900,
-      channel: finalData.video?.channel || 'Educational Masterclass',
-      thumbnail_url: finalData.video?.thumbnail_url || 'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=800&auto=format&fit=crop&q=60',
-      processed_at: finalData.video?.processed_at || new Date().toISOString(),
-      summary: finalSummary,
-      original_summary: JSON.parse(JSON.stringify(finalSummary)),
-      translations: {},
-      questions: questionsWithDefaults,
-      flashcards: flashcardsWithDefaults,
-      personal_note: finalData.video?.personal_note || '',
-      completion_percentage: finalData.video?.completion_percentage || 0,
-    };
+    return normalizeProcessedPayload(finalData, videoId, videoTitle, isUrl ? urlOrTitle : '', userId);
   }
 
   throw new Error('Video processing ended without complete data payload.');
@@ -245,9 +334,10 @@ export async function sendChatMessage(
 ): Promise<{ answer: string; sources: RAGSource[] }> {
   const endpoint = getApiUrl('/api/chat-with-video');
   try {
+    const authHeaders = await getAuthHeaders();
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         video_id: videoId,
         query,
@@ -287,13 +377,13 @@ export async function fetchChatHistory(
   videoId: string,
   userId?: string
 ): Promise<RAGChatMessage[]> {
-  const path = userId
-    ? `/api/chat-history/${videoId}?user_id=${encodeURIComponent(userId)}`
-    : `/api/chat-history/${videoId}`;
+  if (!userId) return [];
+  const path = `/api/chat-history/${videoId}?user_id=${encodeURIComponent(userId)}`;
   const endpoint = getApiUrl(path);
 
   try {
-    const response = await fetch(endpoint);
+    const authHeaders = await getAuthHeaders();
+    const response = await fetch(endpoint, { headers: { ...authHeaders } });
     if (response.ok) {
       const data = await response.json();
       if (Array.isArray(data.history) && data.history.length > 0) {
@@ -315,14 +405,16 @@ export async function fetchChatHistory(
 }
 
 export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[]> {
-  const path = userId ? `/api/videos?user_id=${encodeURIComponent(userId)}` : `/api/videos`;
+  if (!userId) return [];
+  const path = `/api/videos?user_id=${encodeURIComponent(userId)}`;
   const endpoint = getApiUrl(path);
 
   try {
-    const response = await fetch(endpoint);
+    const authHeaders = await getAuthHeaders();
+    const response = await fetch(endpoint, { headers: { ...authHeaders } });
     if (response.ok) {
       const data = await response.json();
-      if (Array.isArray(data.videos) && data.videos.length > 0) {
+      if (Array.isArray(data.videos)) {
         return data.videos;
       }
     }
@@ -332,10 +424,14 @@ export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[
   return [];
 }
 
-export async function deleteVideoFromHistory(videoId: string): Promise<boolean> {
-  const endpoint = getApiUrl(`/api/videos/${videoId}`);
+export async function deleteVideoFromHistory(videoId: string, userId?: string): Promise<boolean> {
+  const path = userId
+    ? `/api/videos/${videoId}?user_id=${encodeURIComponent(userId)}`
+    : `/api/videos/${videoId}`;
+  const endpoint = getApiUrl(path);
   try {
-    const response = await fetch(endpoint, { method: 'DELETE' });
+    const authHeaders = await getAuthHeaders();
+    const response = await fetch(endpoint, { method: 'DELETE', headers: { ...authHeaders } });
     if (response.ok) {
       return true;
     }
@@ -346,11 +442,13 @@ export async function deleteVideoFromHistory(videoId: string): Promise<boolean> 
 }
 
 export async function savePersonalNote(videoId: string, content: string, userId?: string): Promise<boolean> {
+  if (!userId) return false;
   const endpoint = getApiUrl('/api/save-note');
   try {
+    const authHeaders = await getAuthHeaders();
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ video_id: videoId, content, user_id: userId }),
     });
     if (response.ok) {

@@ -222,6 +222,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.removeItem('readinstead_user_profile');
     localStorage.removeItem('readinstead_saved_videos');
     localStorage.removeItem('readinstead_active_video_id');
+    localStorage.removeItem('readinstead_active_tab');
+    localStorage.removeItem('readinstead_inflight_yt');
   };
 
   const resetPassword = async (email: string) => {

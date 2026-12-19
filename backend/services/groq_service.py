@@ -8,6 +8,14 @@ import asyncio
 from typing import Dict, Any, List, Optional, Tuple, Callable
 from dotenv import load_dotenv
 
+from services.perf_logger import (
+    GroqCallRecord,
+    PerformanceTracker,
+    clear_tracker,
+    get_current_tracker,
+    start_tracker,
+)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("ReadInstead.GroqService")
 
@@ -24,16 +32,76 @@ class TokenManager:
     HARD_MAX_CHUNK_INPUT_TOKENS = int(os.environ.get("HARD_MAX_CHUNK_INPUT_TOKENS", 4000))
     MAX_COMPLETION_TOKENS = int(os.environ.get("MAX_COMPLETION_TOKENS", 1200))
     OVERLAP_TOKENS = int(os.environ.get("CHUNK_OVERLAP_TOKENS", 80))
+    MAX_SYNTHESIS_INPUT_TOKENS = int(os.environ.get("MAX_SYNTHESIS_INPUT_TOKENS", 3200))
+    MAX_REQUEST_INPUT_TOKENS = int(os.environ.get("MAX_REQUEST_INPUT_TOKENS", 5500))
 
     @staticmethod
     def estimate_tokens(text: str) -> int:
-        """Fast token estimation (~1.33 tokens per word or ~4 chars per token)."""
+        """
+        Conservative multilingual-aware token estimation.
+        Handles English (~1.35 tok/word, ~3.6 chars/tok) and non-ASCII/CJK/Indic/Arabic
+        scripts (~1.1 tok/non-ASCII char or UTF-8 byte density) to prevent context overflows.
+        """
         if not text:
             return 0
         word_count = len(text.split())
         char_count = len(text)
-        # Conservative blended estimation
-        return max(int(word_count * 1.33), int(char_count / 3.8))
+        non_ascii = sum(1 for ch in text if ord(ch) > 127)
+        if non_ascii == 0:
+            return max(int(word_count * 1.35), int(char_count / 3.6), 1)
+        ascii_chars = char_count - non_ascii
+        utf8_bytes = len(text.encode("utf-8"))
+        return max(
+            int(word_count * 1.35),
+            int(ascii_chars / 3.6 + non_ascii * 1.15),
+            int(utf8_bytes / 2.6),
+            1,
+        )
+
+    @classmethod
+    def split_text_to_max_tokens(cls, text: str, max_tokens: int) -> List[str]:
+        """
+        Splits arbitrary text (including unpunctuated, multilingual, or single-token strings)
+        into pieces guaranteed to have estimate_tokens(piece) <= max_tokens.
+        """
+        if not text or not text.strip():
+            return []
+        max_tokens = max(64, int(max_tokens))
+        if cls.estimate_tokens(text) <= max_tokens:
+            return [text.strip()]
+
+        pieces: List[str] = []
+        words = text.split()
+        cur_words: List[str] = []
+
+        for w in words:
+            if cls.estimate_tokens(w) > max_tokens:
+                if cur_words:
+                    pieces.append(" ".join(cur_words))
+                    cur_words = []
+                # Split giant token without whitespace by character slices
+                step = max(32, int(len(w) * (max_tokens / max(1, cls.estimate_tokens(w))) * 0.85))
+                start = 0
+                while start < len(w):
+                    end = min(len(w), start + step)
+                    slice_str = w[start:end]
+                    while len(slice_str) > 1 and cls.estimate_tokens(slice_str) > max_tokens:
+                        end = start + max(1, (end - start) // 2)
+                        slice_str = w[start:end]
+                    pieces.append(slice_str)
+                    start = end
+                continue
+
+            candidate = " ".join(cur_words + [w]) if cur_words else w
+            if cls.estimate_tokens(candidate) > max_tokens and cur_words:
+                pieces.append(" ".join(cur_words))
+                cur_words = [w]
+            else:
+                cur_words.append(w)
+
+        if cur_words:
+            pieces.append(" ".join(cur_words))
+        return pieces
 
     @classmethod
     def parse_timestamp_to_seconds(cls, ts_str: str) -> int:
@@ -122,74 +190,73 @@ class TokenManager:
     def create_token_aware_chunks(
         cls,
         raw_transcript: str,
-        video_duration_seconds: int = 1500,
+        video_duration_seconds: int = 0,
         target_tokens: int = None
     ) -> List[Dict[str, Any]]:
         """
         Groups transcript segments into coherent chunks of approximately target_tokens size.
-        Never splits in the middle of a sentence or timestamp segment.
-        Includes a small overlap across adjacent chunks to preserve continuity.
+        Strictly enforces HARD_MAX_CHUNK_INPUT_TOKENS on EVERY chunk (including overlap)
+        across punctuated, unpunctuated, multilingual, and giant-segment inputs.
         """
-        target = target_tokens or cls.TARGET_CHUNK_INPUT_TOKENS
-        segments = cls.split_into_semantic_segments(raw_transcript)
-        if not segments:
+        hard_max = cls.HARD_MAX_CHUNK_INPUT_TOKENS
+        requested_target = target_tokens or cls.TARGET_CHUNK_INPUT_TOKENS
+        target = min(requested_target, hard_max)
+        # Leave small headroom for overlap & timestamp prefix
+        seg_max = max(128, min(target, hard_max - cls.OVERLAP_TOKENS - 32))
+
+        raw_segments = cls.split_into_semantic_segments(raw_transcript)
+        if not raw_segments:
             return []
+
+        # Sub-split any oversized segment so every atomic segment fits safely within hard_max
+        segments: List[Dict[str, Any]] = []
+        for seg in raw_segments:
+            if seg["tokens"] <= seg_max and cls.estimate_tokens(seg["raw_block"]) <= seg_max:
+                segments.append(seg)
+            else:
+                sub_parts = cls.split_text_to_max_tokens(seg["text"], max(64, seg_max - 16))
+                total_parts = max(1, len(sub_parts))
+                base_sec = seg["start_seconds"]
+                span_sec = max(10, int(seg["tokens"] * 0.3))
+                for p_idx, sub_text in enumerate(sub_parts):
+                    sub_sec = base_sec + int((p_idx / total_parts) * span_sec)
+                    sub_ts = cls.format_seconds(sub_sec)
+                    sub_raw = f"[{sub_ts}] {sub_text}"
+                    # Final guarantee that prefixed block still fits
+                    if cls.estimate_tokens(sub_raw) > hard_max:
+                        tighter = cls.split_text_to_max_tokens(sub_raw, hard_max)
+                        for t_part in tighter:
+                            segments.append({
+                                "start_seconds": sub_sec,
+                                "timestamp": sub_ts,
+                                "raw_block": t_part,
+                                "text": t_part,
+                                "tokens": cls.estimate_tokens(t_part),
+                            })
+                    else:
+                        segments.append({
+                            "start_seconds": sub_sec,
+                            "timestamp": sub_ts,
+                            "raw_block": sub_raw,
+                            "text": sub_text,
+                            "tokens": cls.estimate_tokens(sub_raw),
+                        })
 
         chunks: List[Dict[str, Any]] = []
         current_segments: List[Dict[str, Any]] = []
-        current_token_count = 0
         seg_index = 0
 
-        while seg_index < len(segments):
-            seg = segments[seg_index]
-            seg_tokens = seg["tokens"]
+        def _finalize_chunk(segs_to_emit: List[Dict[str, Any]], is_final: bool = False) -> None:
+            start_sec = segs_to_emit[0]["start_seconds"]
+            if chunks:
+                start_sec = max(start_sec, chunks[-1]["start_seconds"])
+            if is_final:
+                end_sec = max(int(video_duration_seconds or 0), segs_to_emit[-1]["start_seconds"] + 15, start_sec + 15)
+            else:
+                end_sec = max(segs_to_emit[-1]["start_seconds"] + 15, start_sec + 30)
 
-            # If adding this segment exceeds target tokens and we already have content
-            if current_token_count + seg_tokens > target and current_segments:
-                # Finalize current chunk
-                start_sec = current_segments[0]["start_seconds"]
-                end_sec = current_segments[-1]["start_seconds"] + 15
-                if chunks and chunks[-1]["end_seconds"] > start_sec:
-                    start_sec = max(start_sec, chunks[-1]["start_seconds"] + 1)
-                end_sec = max(end_sec, start_sec + 30)
-
-                combined_text = " ".join([s["raw_block"] for s in current_segments])
-                chunk_seq = len(chunks)
-
-                chunks.append({
-                    "sequence_number": chunk_seq,
-                    "chunk_id": f"chunk_{chunk_seq}",
-                    "start_seconds": start_sec,
-                    "end_seconds": end_sec,
-                    "start_time": cls.format_seconds(start_sec),
-                    "end_time": cls.format_seconds(end_sec),
-                    "transcript": combined_text,
-                    "token_count": current_token_count,
-                    "processing_status": "pending"
-                })
-
-                # Overlap: keep the last few segments totaling ~OVERLAP_TOKENS for context
-                overlap_segments = []
-                overlap_tokens = 0
-                for prev_seg in reversed(current_segments):
-                    if overlap_tokens + prev_seg["tokens"] <= cls.OVERLAP_TOKENS:
-                        overlap_segments.insert(0, prev_seg)
-                        overlap_tokens += prev_seg["tokens"]
-                    else:
-                        break
-
-                current_segments = list(overlap_segments)
-                current_token_count = overlap_tokens
-
-            current_segments.append(seg)
-            current_token_count += seg_tokens
-            seg_index += 1
-
-        # Final remaining chunk
-        if current_segments:
-            start_sec = current_segments[0]["start_seconds"]
-            end_sec = max(video_duration_seconds, current_segments[-1]["start_seconds"] + 15)
-            combined_text = " ".join([s["raw_block"] for s in current_segments])
+            combined_text = " ".join([s["raw_block"] for s in segs_to_emit])
+            actual_tokens = cls.estimate_tokens(combined_text)
             chunk_seq = len(chunks)
 
             chunks.append({
@@ -200,11 +267,42 @@ class TokenManager:
                 "start_time": cls.format_seconds(start_sec),
                 "end_time": cls.format_seconds(end_sec),
                 "transcript": combined_text,
-                "token_count": current_token_count,
+                "token_count": actual_tokens,
                 "processing_status": "pending"
             })
 
-        logger.info(f"[TOKEN CHUNKER] Created {len(chunks)} token-aware chunks from transcript ({len(segments)} segments, target: {target} tokens).")
+        while seg_index < len(segments):
+            seg = segments[seg_index]
+            candidate_text = " ".join([s["raw_block"] for s in current_segments] + [seg["raw_block"]])
+            candidate_tokens = cls.estimate_tokens(candidate_text)
+
+            if current_segments and (candidate_tokens > target or candidate_tokens > hard_max):
+                _finalize_chunk(current_segments, is_final=False)
+
+                # Overlap: keep trailing segments totaling <= OVERLAP_TOKENS, ONLY if next seg still fits <= hard_max
+                overlap_segments: List[Dict[str, Any]] = []
+                overlap_tokens = 0
+                for prev_seg in reversed(current_segments):
+                    if overlap_tokens + prev_seg["tokens"] <= cls.OVERLAP_TOKENS:
+                        test_overlap = [prev_seg] + overlap_segments
+                        test_with_next = " ".join([s["raw_block"] for s in test_overlap] + [seg["raw_block"]])
+                        if cls.estimate_tokens(test_with_next) <= hard_max:
+                            overlap_segments.insert(0, prev_seg)
+                            overlap_tokens += prev_seg["tokens"]
+                        else:
+                            break
+                    else:
+                        break
+
+                current_segments = list(overlap_segments)
+
+            current_segments.append(seg)
+            seg_index += 1
+
+        if current_segments:
+            _finalize_chunk(current_segments, is_final=True)
+
+        logger.info(f"[TOKEN CHUNKER] Created {len(chunks)} token-aware chunks from transcript ({len(segments)} segments, target: {target}, hard_max: {hard_max}).")
         return chunks
 
 
@@ -239,38 +337,195 @@ class GroqKeyPoolManager:
         if not self.keys:
             return ""
         async with self._lock:
-            key = self.keys[self._current_index % len(self.keys)]
+            idx = self._current_index % len(self.keys)
+            key = self.keys[idx]
             self._current_index += 1
             return key
+
+    async def get_next_key_with_slot(self) -> Tuple[str, str]:
+        if not self.keys:
+            return ("none", "")
+        async with self._lock:
+            idx = self._current_index % len(self.keys)
+            key = self.keys[idx]
+            self._current_index += 1
+            return (f"key_{idx + 1}/{len(self.keys)}", key)
 
 
 class RateLimitedGroqClient:
     """
     Controlled worker client for Groq API calls.
-    Respects Tokens Per Minute (TPM) limits by tracking tokens and response headers,
-    and applies exponential backoff on 429/413 errors.
+    - Reuses one AsyncOpenAI client per API key across requests.
+    - Tracks per-key rate-limit cooldowns from HTTP 429 headers / reset hints and
+      rotates immediately to non-cooled keys before falling back to other models.
+    - Enforces request token budgets and capped retry/exponential backoff limits.
     """
-    def __init__(self, pool_manager: GroqKeyPoolManager):
+    def __init__(self, pool_manager: GroqKeyPoolManager, client_factory: Optional[Callable[[str], Any]] = None):
         self.pool_manager = pool_manager
         self.min_delay_seconds = float(os.environ.get("GROQ_REQUEST_PACE_SECONDS", "1.5"))
+        self.max_retries = int(os.environ.get("GROQ_MAX_RETRIES", "8"))
         self._last_request_time = 0.0
         self._rate_limit_lock = asyncio.Lock()
+        self._clients: Dict[str, Any] = {}
+        self._key_cooldowns: Dict[str, float] = {}
+        self._key_consecutive_429: Dict[str, int] = {}
+        self._dead_keys: set = set()
+        self._client_factory = client_factory
+
+    def _get_client(self, api_key: str) -> Any:
+        if api_key not in self._clients:
+            if self._client_factory is not None:
+                self._clients[api_key] = self._client_factory(api_key)
+            else:
+                from openai import AsyncOpenAI
+                self._clients[api_key] = AsyncOpenAI(
+                    base_url="https://api.groq.com/openai/v1",
+                    api_key=api_key,
+                    timeout=45.0,
+                )
+        return self._clients[api_key]
+
+    async def aclose(self) -> None:
+        for client in list(self._clients.values()):
+            close_fn = getattr(client, "close", None)
+            if close_fn:
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+        self._clients.clear()
+
+    @staticmethod
+    def _parse_duration_header(val: Optional[str]) -> Optional[float]:
+        if not val:
+            return None
+        s = str(val).strip().lower()
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        total = 0.0
+        matched = False
+        for num, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", s):
+            matched = True
+            v = float(num)
+            if unit == "ms":
+                total += v / 1000.0
+            elif unit == "s":
+                total += v
+            elif unit == "m":
+                total += v * 60.0
+            elif unit == "h":
+                total += v * 3600.0
+        return total if matched else None
+
+    @classmethod
+    def _parse_rate_limit_wait(cls, exc: Exception, consecutive_429: int) -> float:
+        headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+        if isinstance(headers, dict) or hasattr(headers, "get"):
+            for hdr_name in ("retry-after", "Retry-After", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+                parsed = cls._parse_duration_header(headers.get(hdr_name))
+                if parsed is not None and parsed > 0:
+                    return min(60.0, max(1.0, parsed + 0.5))
+
+        err_str = str(exc).lower()
+        match = re.search(r"retry\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*(ms|s|m)?", err_str)
+        if match:
+            val = float(match.group(1))
+            unit = match.group(2) or "s"
+            if unit == "ms":
+                val /= 1000.0
+            elif unit == "m":
+                val *= 60.0
+            return min(60.0, max(1.0, val + 0.5))
+
+        return min(30.0, 2.0 * (2 ** min(consecutive_429, 4)))
+
+    async def _pick_available_key(self) -> Tuple[str, str, float]:
+        """
+        Selects the next available non-dead key that is not in rate-limit cooldown.
+        If all non-dead keys are in cooldown, returns the key with shortest remaining cooldown.
+        """
+        keys = [k for k in self.pool_manager.keys if k not in self._dead_keys]
+        if not keys:
+            return ("none", "", 0.0)
+
+        now = time.perf_counter()
+        n = len(self.pool_manager.keys)
+        for _ in range(n):
+            slot, key = await self.pool_manager.get_next_key_with_slot()
+            if key in self._dead_keys:
+                continue
+            cooldown_until = self._key_cooldowns.get(key, 0.0)
+            if cooldown_until <= now:
+                return (slot, key, 0.0)
+
+        # All remaining keys are in cooldown: find shortest remaining wait
+        best_key = min(keys, key=lambda k: self._key_cooldowns.get(k, 0.0))
+        idx = self.pool_manager.keys.index(best_key)
+        wait_s = max(0.0, self._key_cooldowns.get(best_key, 0.0) - now)
+        return (f"key_{idx + 1}/{n}", best_key, wait_s)
+
+    async def execute_text_request(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.2,
+        max_completion_tokens: int = 1200,
+        candidate_models: List[str] = None,
+        stage: str = "unknown"
+    ) -> Tuple[str, str]:
+        """Executes a rate-limited free-form text completion and returns (content, model_used)."""
+        return await self._execute_completion(
+            messages=messages,
+            temperature=temperature,
+            max_completion_tokens=max_completion_tokens,
+            candidate_models=candidate_models,
+            stage=stage,
+            json_mode=False,
+        )
 
     async def execute_structured_request(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.2,
         max_completion_tokens: int = 1200,
-        candidate_models: List[str] = None
+        candidate_models: List[str] = None,
+        stage: str = "unknown"
     ) -> Dict[str, Any]:
         """
-        Executes a rate-limited JSON completion request with retry, backoff, and model fallback.
-        Primary model: openai/gpt-oss-20b.
+        Executes a rate-limited JSON completion request with intelligent key rotation,
+        rate-limit header backoff, client reuse, and model fallback.
         """
-        from openai import AsyncOpenAI
+        return await self._execute_completion(
+            messages=messages,
+            temperature=temperature,
+            max_completion_tokens=max_completion_tokens,
+            candidate_models=candidate_models,
+            stage=stage,
+            json_mode=True,
+        )
 
+    async def _execute_completion(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.2,
+        max_completion_tokens: int = 1200,
+        candidate_models: List[str] = None,
+        stage: str = "unknown",
+        json_mode: bool = True,
+    ) -> Any:
         if not self.pool_manager.keys:
             raise ValueError("No Groq API keys configured in environment.")
+
+        # Request-level token budget guard
+        total_input_est = sum(TokenManager.estimate_tokens(m.get("content", "")) for m in messages)
+        if total_input_est > TokenManager.MAX_REQUEST_INPUT_TOKENS:
+            raise ValueError(
+                f"Groq request input for stage '{stage}' ({total_input_est} est. tokens) "
+                f"exceeds MAX_REQUEST_INPUT_TOKENS ({TokenManager.MAX_REQUEST_INPUT_TOKENS})."
+            )
 
         models = candidate_models or [
             "openai/gpt-oss-20b",
@@ -279,91 +534,151 @@ class RateLimitedGroqClient:
             "groq/compound"
         ]
 
+        tracker = get_current_tracker()
         total_keys = len(self.pool_manager.keys)
-        max_attempts = total_keys * len(models)
+        max_attempts = max(self.max_retries, total_keys * len(models))
+        model_idx = 0
         attempt = 0
         last_exception = None
 
-        while attempt < max_attempts:
-            attempt += 1
-            api_key = await self.pool_manager.get_next_key()
+        while attempt < max_attempts and model_idx < len(models):
+            key_slot, api_key, cooldown_wait = await self._pick_available_key()
             if not api_key:
-                await asyncio.sleep(0.5)
-                continue
+                break
 
-            for model_name in models:
-                # Pacing lock to prevent hammering Groq TPM
-                async with self._rate_limit_lock:
-                    now = time.time()
-                    elapsed = now - self._last_request_time
-                    if elapsed < self.min_delay_seconds:
-                        await asyncio.sleep(self.min_delay_seconds - elapsed)
-                    self._last_request_time = time.time()
+            if cooldown_wait > 0:
+                logger.warning(f"[GROQ COOLDOWN WAIT] All active keys rate-limited; pausing {cooldown_wait:.2f}s for {key_slot}.")
+                await asyncio.sleep(cooldown_wait)
+
+            model_name = models[model_idx]
+            attempt += 1
+
+            # Global pacing lock across requests
+            async with self._rate_limit_lock:
+                now = time.perf_counter()
+                elapsed = now - self._last_request_time
+                if self._last_request_time > 0 and elapsed < self.min_delay_seconds:
+                    await asyncio.sleep(self.min_delay_seconds - elapsed)
+                self._last_request_time = time.perf_counter()
+
+            call_t0 = time.perf_counter()
+            content = None
+            try:
+                logger.info(f"[GROQ PACED CALL] Stage: {stage} | Attempt #{attempt} | Model: {model_name} | KeySlot: {key_slot}")
+                client = self._get_client(api_key)
+
+                kwargs: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": messages,
+                    "temperature": temperature,
+                }
+                if json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
 
                 try:
-                    logger.info(f"[GROQ PACED CALL] Attempt #{attempt} | Model: {model_name} | Key ending: ...{api_key[-6:]}")
-                    client = AsyncOpenAI(
-                        base_url="https://api.groq.com/openai/v1",
-                        api_key=api_key,
-                        timeout=45.0
-                    )
+                    kwargs["max_completion_tokens"] = max_completion_tokens
+                    response = await client.chat.completions.create(**kwargs)
+                except TypeError:
+                    kwargs.pop("max_completion_tokens", None)
+                    kwargs["max_tokens"] = max_completion_tokens
+                    response = await client.chat.completions.create(**kwargs)
 
-                    # Determine parameter compatibility
-                    kwargs: Dict[str, Any] = {
-                        "model": model_name,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "response_format": {"type": "json_object"}
-                    }
-                    
-                    # Use max_completion_tokens if supported, fallback to max_tokens
+                call_latency = time.perf_counter() - call_t0
+                usage = getattr(response, "usage", None)
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+                total_tokens = int(getattr(usage, "total_tokens", 0) or (prompt_tokens + completion_tokens)) if usage else 0
+                usage_source = "api_response" if usage is not None else "unavailable"
+
+                content = response.choices[0].message.content
+                if not content or not content.strip():
+                    raise ValueError("Empty completion returned from Groq API.")
+
+                result_val: Any = (content, model_name)
+                if json_mode:
                     try:
-                        kwargs["max_completion_tokens"] = max_completion_tokens
-                        response = await client.chat.completions.create(**kwargs)
-                    except TypeError:
-                        kwargs.pop("max_completion_tokens", None)
-                        kwargs["max_tokens"] = max_completion_tokens
-                        response = await client.chat.completions.create(**kwargs)
-
-                    content = response.choices[0].message.content
-                    if not content or not content.strip():
-                        raise ValueError("Empty completion returned from Groq API.")
-
-                    parsed_json = json.loads(content)
-                    return parsed_json
-
-                except json.JSONDecodeError as jde:
-                    logger.warning(f"[GROQ JSON PARSE ERROR] Model {model_name} returned non-JSON text: {jde}")
-                    last_exception = jde
-                    # Clean up raw markdown blocks if possible
-                    if content and "{" in content and "}" in content:
-                        try:
+                        result_val = json.loads(content)
+                    except json.JSONDecodeError:
+                        if "{" in content and "}" in content:
                             start_i = content.find("{")
                             end_i = content.rfind("}") + 1
-                            return json.loads(content[start_i:end_i])
-                        except Exception:
-                            pass
-                except Exception as e:
-                    err_str = str(e).lower()
-                    last_exception = e
-                    
-                    # 429 Rate Limit or 413 Payload Too Large
-                    if "429" in err_str or "rate_limit" in err_str or "rate limit" in err_str or "tpm" in err_str:
-                        retry_after = 6.0
-                        # Check for retry-after hint in error
-                        match = re.search(r'retry\s+after\s+(\d+(?:\.\d+)?)', err_str)
-                        if match:
-                            retry_after = max(3.0, float(match.group(1)) + 1.0)
-                        logger.warning(f"[GROQ RATE LIMIT 429/TPM] Pausing {retry_after:.1f}s before retry with next key/model. ({e})")
-                        await asyncio.sleep(retry_after)
-                    elif "413" in err_str:
-                        logger.warning(f"[GROQ 413 TOO LARGE] Request payload too large for {model_name}. Attempting next model...")
-                        await asyncio.sleep(2.0)
-                    else:
-                        logger.warning(f"[GROQ CALL FAILED] Error with model {model_name}: {e}. Trying next...")
-                        await asyncio.sleep(1.0)
+                            result_val = json.loads(content[start_i:end_i])
+                        else:
+                            raise
 
-        raise RuntimeError(f"All Groq API requests failed after {max_attempts} attempts. Last error: {last_exception}")
+                # Reset consecutive 429 count for this key on success
+                self._key_consecutive_429[api_key] = 0
+                self._key_cooldowns.pop(api_key, None)
+
+                if tracker:
+                    tracker.record_groq_call(GroqCallRecord(
+                        stage=stage,
+                        model=model_name,
+                        key_slot=key_slot,
+                        latency_s=call_latency,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=total_tokens,
+                        usage_source=usage_source,
+                        retries=0,
+                        rate_limit_errors=0,
+                        success=True,
+                    ))
+                return result_val
+
+            except json.JSONDecodeError as jde:
+                call_latency = time.perf_counter() - call_t0
+                logger.warning(f"[GROQ JSON PARSE ERROR] Model {model_name} returned non-JSON text: {jde}")
+                last_exception = jde
+                if tracker:
+                    tracker.record_groq_call(GroqCallRecord(
+                        stage=stage, model=model_name, key_slot=key_slot, latency_s=call_latency,
+                        retries=1, success=False, error_type="JSONDecodeError"
+                    ))
+                model_idx += 1
+
+            except Exception as e:
+                call_latency = time.perf_counter() - call_t0
+                err_str = str(e).lower()
+                status_code = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+                last_exception = e
+
+                is_auth_err = status_code == 401 or "401" in err_str or "invalid_api_key" in err_str or "invalid api key" in err_str
+                is_rate_limit = status_code == 429 or "429" in err_str or "rate_limit" in err_str or "rate limit" in err_str or "tpm" in err_str
+                is_too_large = status_code == 413 or "413" in err_str
+
+                if tracker:
+                    tracker.record_groq_call(GroqCallRecord(
+                        stage=stage, model=model_name, key_slot=key_slot, latency_s=call_latency,
+                        retries=1, rate_limit_errors=1 if is_rate_limit else 0,
+                        success=False, error_type=type(e).__name__
+                    ))
+
+                if is_auth_err:
+                    logger.error(f"[GROQ AUTH ERROR] Marking {key_slot} unavailable (401).")
+                    self._dead_keys.add(api_key)
+                elif is_rate_limit:
+                    consec = self._key_consecutive_429.get(api_key, 0) + 1
+                    self._key_consecutive_429[api_key] = consec
+                    wait_s = self._parse_rate_limit_wait(e, consec)
+                    self._key_cooldowns[api_key] = time.perf_counter() + wait_s
+                    logger.warning(
+                        f"[GROQ RATE LIMIT 429] Placing {key_slot} in {wait_s:.2f}s cooldown and rotating key "
+                        f"(keeping model {model_name})."
+                    )
+                    # If only 1 live key exists and we keep hitting 429, eventually advance model too
+                    live_keys = [k for k in self.pool_manager.keys if k not in self._dead_keys]
+                    if len(live_keys) <= 1 and consec >= 2:
+                        model_idx = min(model_idx + 1, len(models) - 1)
+                elif is_too_large:
+                    logger.warning(f"[GROQ 413 TOO LARGE] Request payload too large for {model_name}. Falling back to next model...")
+                    model_idx += 1
+                else:
+                    logger.warning(f"[GROQ CALL FAILED] Error with model {model_name} on {key_slot}: {type(e).__name__}. Rotating...")
+                    model_idx += 1
+                    await asyncio.sleep(0.25)
+
+        raise RuntimeError(f"All Groq API requests failed after {attempt} attempts. Last error: {last_exception}")
 
 
 class GroqOpenAIService:
@@ -375,9 +690,10 @@ class GroqOpenAIService:
     3. Hierarchical multi-level synthesis (Section reduction when required -> Final Synthesis)
     4. Grounded Timestamp-Aware Q&A and Flashcard bank generation
     """
-    def __init__(self, pool_manager: GroqKeyPoolManager = None):
+    def __init__(self, pool_manager: GroqKeyPoolManager = None, client_factory: Optional[Callable[[str], Any]] = None):
         self.pool_manager = pool_manager or GroqKeyPoolManager()
-        self.client = RateLimitedGroqClient(self.pool_manager)
+        self.client = RateLimitedGroqClient(self.pool_manager, client_factory=client_factory)
+        self.last_metrics: Dict[str, Any] = {}
 
     async def extract_chunk_knowledge(
         self,
@@ -432,8 +748,13 @@ SECTION TRANSCRIPT [{start_t} - {end_t}]:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.1,
-            max_completion_tokens=1000
+            max_completion_tokens=1000,
+            stage=f"chunk_{seq}"
         )
+        # Preserve authoritative chunk timestamps regardless of LLM output drift
+        result["start_seconds"] = chunk.get("start_seconds", result.get("start_seconds", 0))
+        result["end_seconds"] = chunk.get("end_seconds", result.get("end_seconds", 0))
+        result["timestamp_range"] = f"{start_t} - {end_t}"
         return result
 
     async def synthesize_section_knowledge(
@@ -476,7 +797,8 @@ SEGMENT SUMMARIES:
         return await self.client.execute_structured_request(
             messages=messages,
             temperature=0.15,
-            max_completion_tokens=1000
+            max_completion_tokens=1000,
+            stage=f"section_{section_number}"
         )
 
     async def synthesize_final_summary(
@@ -545,7 +867,8 @@ Return EXACTLY ONE JSON object with this schema:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.2,
-            max_completion_tokens=1500
+            max_completion_tokens=1500,
+            stage="final_summary"
         )
 
         # Fallback chapter timeline if model omitted it
@@ -718,7 +1041,8 @@ Return EXACTLY ONE JSON object with this structure:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.2,
-            max_completion_tokens=1500
+            max_completion_tokens=1500,
+            stage="qna_flashcards"
         )
 
         # Ensure flashcards are always populated from concepts if LLM returned too few
@@ -774,47 +1098,189 @@ Return EXACTLY ONE JSON object with this structure:
 
         return True
 
+    async def _reduce_knowledge_hierarchically(
+        self,
+        items: List[Dict[str, Any]],
+        video_title: str,
+        max_digest_tokens: Optional[int] = None,
+        on_progress: Optional[Callable[[str, int, int, str], Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Recursively reduces chunk/section summaries in groups of 3 until both item count <= 5
+        and estimated digest size <= max_digest_tokens, ensuring every video section
+        contributes without overflowing Groq context limits.
+        """
+        budget = max_digest_tokens or TokenManager.MAX_SYNTHESIS_INPUT_TOKENS
+        current = list(items)
+        depth = 0
+
+        def _digest_tokens(entries: List[Dict[str, Any]]) -> int:
+            text = "\n\n".join(
+                f"{e.get('timestamp_range', '')} {e.get('chunk_summary', '')} {'; '.join(e.get('key_points', [])[:4])}"
+                for e in entries
+            )
+            return TokenManager.estimate_tokens(text)
+
+        while len(current) > 5 or _digest_tokens(current) > budget:
+            if len(current) <= 1:
+                break
+            depth += 1
+            if on_progress:
+                await on_progress("section_synthesis", depth, depth, f"Synthesizing section knowledge (level {depth})...")
+
+            chunk_groups = [current[i:i + 3] for i in range(0, len(current), 3)]
+            if len(chunk_groups) == len(current):
+                # Cannot group smaller than 2; group by 2
+                chunk_groups = [current[i:i + 2] for i in range(0, len(current), 2)]
+
+            reduced_sections: List[Dict[str, Any]] = []
+            for sec_idx, group in enumerate(chunk_groups):
+                sec_res = await self.synthesize_section_knowledge(group, video_title, sec_idx + 1)
+                first_chunk = group[0]
+                last_chunk = group[-1]
+                start_s = int(first_chunk.get("start_seconds", 0))
+                end_s = max(start_s, int(last_chunk.get("end_seconds", start_s)))
+                reduced_sections.append({
+                    "timestamp_range": f"{TokenManager.format_seconds(start_s)} - {TokenManager.format_seconds(end_s)}",
+                    "start_seconds": start_s,
+                    "end_seconds": end_s,
+                    "chunk_summary": sec_res.get("section_summary", ""),
+                    "key_points": sec_res.get("section_key_points", []),
+                    "important_concepts": sec_res.get("section_concepts", []),
+                })
+            current = reduced_sections
+
+        return current
+
     async def generate_all_learning_materials(
         self,
         transcript_text: str,
         video_title: str,
-        video_duration_seconds: int = 1500,
-        on_progress: Optional[Callable[[str, int, int, str], Any]] = None
+        video_duration_seconds: int = 0,
+        on_progress: Optional[Callable[[str, int, int, str], Any]] = None,
+        existing_chunks: Optional[List[Dict[str, Any]]] = None,
+        on_chunk_complete: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, Any]:
         """
         Master entry point for the Token-Aware Hierarchical AI Pipeline.
-        1. Estimates transcript tokens and dynamically selects processing strategy.
-        2. Chunks transcript into token-aware windows (~3,500 input tokens each).
-        3. Paces requests through controlled queue with rate-limit tracking.
-        4. Performs hierarchical synthesis (Chunk -> Section -> Final).
-        5. Generates timestamp-aware Q&A bank and active recall flashcards.
+        1. Estimates transcript tokens and dynamically selects processing strategy (Short / Medium / Long).
+        2. Chunks transcript into token-aware windows strictly <= HARD_MAX_CHUNK_INPUT_TOKENS.
+        3. Reuses already-completed checkpointed chunks when recovering from partial failures.
+        4. Emits per-chunk checkpoints via on_chunk_complete and performs bounded hierarchical synthesis.
+        5. Generates timestamp-aware Q&A bank and active recall flashcards within Groq token budgets.
         """
         if not transcript_text or len(transcript_text.strip()) < 80:
             raise ValueError("Cannot invoke Groq LLM: Transcript is empty or invalid.")
 
+        ai_t0 = time.perf_counter()
+        tracker = get_current_tracker()
+        local_tracker = tracker is None
+        if local_tracker:
+            tracker = start_tracker("groq_direct", video_title[:64])
+        try:
+            return await self._generate_all_learning_materials_impl(
+                transcript_text=transcript_text,
+                video_title=video_title,
+                video_duration_seconds=video_duration_seconds,
+                on_progress=on_progress,
+                existing_chunks=existing_chunks,
+                on_chunk_complete=on_chunk_complete,
+                tracker=tracker,
+                local_tracker=local_tracker,
+                ai_t0=ai_t0,
+            )
+        finally:
+            if local_tracker:
+                clear_tracker()
+
+    async def _generate_all_learning_materials_impl(
+        self,
+        transcript_text: str,
+        video_title: str,
+        video_duration_seconds: int,
+        on_progress: Optional[Callable[[str, int, int, str], Any]],
+        existing_chunks: Optional[List[Dict[str, Any]]],
+        on_chunk_complete: Optional[Callable[[Dict[str, Any]], Any]],
+        tracker: PerformanceTracker,
+        local_tracker: bool,
+        ai_t0: float,
+    ) -> Dict[str, Any]:
+
         cleaned_transcript = transcript_text.strip()
         total_tokens = TokenManager.estimate_tokens(cleaned_transcript)
+        tracker.video_duration_seconds = int(video_duration_seconds or 0)
+        tracker.transcript_word_count = len(cleaned_transcript.split())
+        tracker.transcript_char_count = len(cleaned_transcript)
+        tracker.estimated_total_tokens = total_tokens
         logger.info(f"[PIPELINE STRATEGY] Video: '{video_title}' | Estimated Tokens: {total_tokens} | Duration: {video_duration_seconds}s")
+
+        # Index any previously completed chunks by sequence_number for recovery
+        reusable_by_seq: Dict[int, Dict[str, Any]] = {}
+        if existing_chunks:
+            for ec in existing_chunks:
+                if ec.get("processing_status") == "completed" and ec.get("chunk_summary"):
+                    reusable_by_seq[int(ec.get("sequence_number", -1))] = ec
 
         # =========================================================================
         # STRATEGY 1: SHORT VIDEO (Total tokens <= 2,500)
-        # Direct synthesis (safely within TPM and context window)
         # =========================================================================
         if total_tokens <= 2500:
             logger.info("[PIPELINE STRATEGY: SHORT] Executing direct single-pass synthesis...")
             if on_progress:
                 await on_progress("synthesizing", 1, 1, "Synthesizing executive summary and study materials...")
 
-            # Single compact chunk extraction
-            chunks = TokenManager.create_token_aware_chunks(cleaned_transcript, video_duration_seconds, target_tokens=3000)
-            chunk_result = await self.extract_chunk_knowledge(chunks[0] if chunks else {
-                "sequence_number": 0, "start_time": "00:00", "end_time": TokenManager.format_seconds(video_duration_seconds),
-                "transcript": cleaned_transcript, "start_seconds": 0, "end_seconds": video_duration_seconds
-            }, video_title)
-            
+            t_chunk0 = time.perf_counter()
+            chunks = TokenManager.create_token_aware_chunks(cleaned_transcript, video_duration_seconds, target_tokens=2500)
+            tracker.chunking_time_s += time.perf_counter() - t_chunk0
+            tracker.chunk_count = len(chunks)
+            tracker.chunk_tokens = [c.get("token_count", 0) for c in chunks]
+
+            target_chunk = chunks[0] if chunks else {
+                "sequence_number": 0,
+                "start_time": "00:00",
+                "end_time": TokenManager.format_seconds(video_duration_seconds),
+                "transcript": cleaned_transcript,
+                "start_seconds": 0,
+                "end_seconds": video_duration_seconds,
+            }
+
+            t_cp0 = time.perf_counter()
+            cached_c0 = reusable_by_seq.get(0)
+            if cached_c0 and cached_c0.get("transcript", "")[:120] == target_chunk["transcript"][:120]:
+                chunk_result = {
+                    "chunk_summary": cached_c0.get("chunk_summary", ""),
+                    "key_points": cached_c0.get("key_points", []),
+                    "important_concepts": cached_c0.get("important_concepts", []),
+                    "examples": cached_c0.get("examples", []),
+                    "timestamp_range": f"{target_chunk['start_time']} - {target_chunk['end_time']}",
+                    "start_seconds": target_chunk["start_seconds"],
+                    "end_seconds": target_chunk["end_seconds"],
+                }
+                tracker.chunks_reused += 1
+            else:
+                chunk_result = await self.extract_chunk_knowledge(target_chunk, video_title)
+                tracker.chunks_processed += 1
+                if on_chunk_complete:
+                    res_cp = on_chunk_complete({
+                        **target_chunk,
+                        "chunk_summary": chunk_result.get("chunk_summary", ""),
+                        "key_points": chunk_result.get("key_points", []),
+                        "important_concepts": chunk_result.get("important_concepts", []),
+                        "examples": chunk_result.get("examples", []),
+                        "processing_status": "completed",
+                    })
+                    if asyncio.iscoroutine(res_cp):
+                        await res_cp
+            tracker.ai_chunk_processing_time_s += time.perf_counter() - t_cp0
+
             accumulated = [chunk_result]
+            t_fs0 = time.perf_counter()
             summary_res = await self.synthesize_final_summary(accumulated, video_title, video_duration_seconds)
+            tracker.ai_final_synthesis_time_s += time.perf_counter() - t_fs0
+
+            t_qna0 = time.perf_counter()
             qna_res = await self.generate_qna_and_flashcards(accumulated, video_title, video_duration_seconds)
+            tracker.ai_qna_flashcards_time_s += time.perf_counter() - t_qna0
 
             merged_output = {
                 **summary_res,
@@ -828,30 +1294,57 @@ Return EXACTLY ONE JSON object with this structure:
                     "processing_status": "completed"
                 }] if chunks else []
             }
+            if not self.validate_llm_output(merged_output, video_title):
+                raise ValueError("Short-video AI generation failed groundedness quality validation.")
+
+            tracker.ai_total_time_s += time.perf_counter() - ai_t0
+            if local_tracker:
+                tracker.finalize("completed")
+                tracker.log_summary()
+            self.last_metrics = tracker.to_dict()
             return merged_output
 
         # =========================================================================
         # STRATEGY 2 & 3: MEDIUM & LONG VIDEOS (Token-Aware Chunking + Hierarchical Synthesis)
         # =========================================================================
+        t_chunk0 = time.perf_counter()
         chunks = TokenManager.create_token_aware_chunks(cleaned_transcript, video_duration_seconds)
+        tracker.chunking_time_s += time.perf_counter() - t_chunk0
         total_chunks = len(chunks)
+        tracker.chunk_count = total_chunks
+        tracker.chunk_tokens = [c.get("token_count", 0) for c in chunks]
         logger.info(f"[PIPELINE STRATEGY: HIERARCHICAL] Processing {total_chunks} token-aware chunks sequentially with pacing...")
 
         accumulated_chunk_knowledge: List[Dict[str, Any]] = []
         processed_chunks_db: List[Dict[str, Any]] = []
 
+        t_cp0 = time.perf_counter()
         for idx, chunk in enumerate(chunks):
             if on_progress:
                 progress_msg = f"Processing video section {idx + 1} of {total_chunks} [{chunk['start_time']} - {chunk['end_time']}]"
                 await on_progress("processing_chunks", idx + 1, total_chunks, progress_msg)
 
-            logger.info(f"[CHUNK PROGRESS] Processing Chunk {idx + 1}/{total_chunks} [{chunk['start_time']} - {chunk['end_time']}] ({chunk['token_count']} tokens)...")
-            
-            # Extract compact knowledge with chunk-level retry
-            chunk_knowledge = await self.extract_chunk_knowledge(chunk, video_title)
+            seq_num = int(chunk["sequence_number"])
+            cached_chunk = reusable_by_seq.get(seq_num)
+            if cached_chunk and cached_chunk.get("transcript", "")[:120] == chunk["transcript"][:120]:
+                logger.info(f"[CHUNK CHECKPOINT REUSE] Reusing completed Chunk {idx + 1}/{total_chunks} [{chunk['start_time']} - {chunk['end_time']}].")
+                chunk_knowledge = {
+                    "chunk_summary": cached_chunk.get("chunk_summary", ""),
+                    "key_points": cached_chunk.get("key_points", []),
+                    "important_concepts": cached_chunk.get("important_concepts", []),
+                    "examples": cached_chunk.get("examples", []),
+                    "timestamp_range": f"{chunk['start_time']} - {chunk['end_time']}",
+                    "start_seconds": chunk["start_seconds"],
+                    "end_seconds": chunk["end_seconds"],
+                }
+                tracker.chunks_reused += 1
+            else:
+                logger.info(f"[CHUNK PROGRESS] Processing Chunk {idx + 1}/{total_chunks} [{chunk['start_time']} - {chunk['end_time']}] ({chunk['token_count']} tokens)...")
+                chunk_knowledge = await self.extract_chunk_knowledge(chunk, video_title)
+                tracker.chunks_processed += 1
+
             accumulated_chunk_knowledge.append(chunk_knowledge)
-            
-            processed_chunks_db.append({
+            db_chunk_record = {
                 "sequence_number": chunk["sequence_number"],
                 "start_seconds": chunk["start_seconds"],
                 "end_seconds": chunk["end_seconds"],
@@ -862,44 +1355,53 @@ Return EXACTLY ONE JSON object with this structure:
                 "key_points": chunk_knowledge.get("key_points", []),
                 "important_concepts": chunk_knowledge.get("important_concepts", []),
                 "examples": chunk_knowledge.get("examples", []),
-                "processing_status": "completed"
-            })
+                "processing_status": "completed",
+            }
+            processed_chunks_db.append(db_chunk_record)
 
-        # Check if hierarchical section reduction is needed (for long/very long videos > 5 chunks)
-        synthesis_input = accumulated_chunk_knowledge
-        if len(accumulated_chunk_knowledge) > 5:
-            logger.info(f"[PIPELINE HIERARCHICAL REDUCTION] Reducing {len(accumulated_chunk_knowledge)} chunk summaries into sections...")
-            if on_progress:
-                await on_progress("section_synthesis", 1, 1, "Synthesizing section knowledge across video arc...")
+            if on_chunk_complete and not (cached_chunk and cached_chunk.get("transcript", "")[:120] == chunk["transcript"][:120]):
+                res_cp = on_chunk_complete(db_chunk_record)
+                if asyncio.iscoroutine(res_cp):
+                    await res_cp
+        tracker.ai_chunk_processing_time_s += time.perf_counter() - t_cp0
 
-            reduced_sections = []
-            # Group into sections of 3 chunks
-            chunk_groups = [accumulated_chunk_knowledge[i:i + 3] for i in range(0, len(accumulated_chunk_knowledge), 3)]
-            for sec_idx, group in enumerate(chunk_groups):
-                sec_res = await self.synthesize_section_knowledge(group, video_title, sec_idx + 1)
-                first_chunk = group[0]
-                last_chunk = group[-1]
-                reduced_sections.append({
-                    "timestamp_range": f"{first_chunk.get('start_seconds', 0)}s - {last_chunk.get('end_seconds', 0)}s",
-                    "start_seconds": first_chunk.get("start_seconds", 0),
-                    "end_seconds": last_chunk.get("end_seconds", 0),
-                    "chunk_summary": sec_res.get("section_summary", ""),
-                    "key_points": sec_res.get("section_key_points", []),
-                    "important_concepts": sec_res.get("section_concepts", [])
-                })
-            synthesis_input = reduced_sections
+        # Recursive hierarchical section reduction for medium/long videos
+        t_sec0 = time.perf_counter()
+        synthesis_input = await self._reduce_knowledge_hierarchically(
+            accumulated_chunk_knowledge,
+            video_title,
+            max_digest_tokens=TokenManager.MAX_SYNTHESIS_INPUT_TOKENS,
+            on_progress=on_progress,
+        )
+        if synthesis_input is not accumulated_chunk_knowledge and len(accumulated_chunk_knowledge) > 5:
+            tracker.ai_section_synthesis_time_s += time.perf_counter() - t_sec0
 
         # Final Synthesis
         if on_progress:
             await on_progress("final_synthesis", 1, 1, "Generating executive summary, key takeaways, and timeline...")
         logger.info("[FINAL SYNTHESIS] Generating executive summary, takeaways, and timeline...")
+        t_fs0 = time.perf_counter()
         summary_result = await self.synthesize_final_summary(synthesis_input, video_title, video_duration_seconds)
+        tracker.ai_final_synthesis_time_s += time.perf_counter() - t_fs0
 
-        # Questions & Flashcards Generation
+        # Questions & Flashcards Generation (bounded to synthesis_input when raw chunks exceed budget)
+        qna_raw_est = TokenManager.estimate_tokens(
+            "\n".join(f"{k.get('chunk_summary', '')} {'; '.join(k.get('key_points', [])[:3])}" for k in accumulated_chunk_knowledge)
+        )
+        qna_input = accumulated_chunk_knowledge if qna_raw_est <= TokenManager.MAX_SYNTHESIS_INPUT_TOKENS else synthesis_input
+
         if on_progress:
             await on_progress("qna_generation", 1, 1, "Formulating grounded multi-level Q&A and active recall cards...")
-        logger.info("[QNA GENERATION] Formulating timestamp-aware Q&A and flashcards from accumulated knowledge...")
-        qna_result = await self.generate_qna_and_flashcards(accumulated_chunk_knowledge, video_title, video_duration_seconds)
+        logger.info("[QNA GENERATION] Formulating timestamp-aware Q&A and flashcards from bounded knowledge...")
+        t_qna0 = time.perf_counter()
+        qna_result = await self.generate_qna_and_flashcards(qna_input, video_title, video_duration_seconds)
+        tracker.ai_qna_flashcards_time_s += time.perf_counter() - t_qna0
+
+        tracker.ai_total_time_s += time.perf_counter() - ai_t0
+        if local_tracker:
+            tracker.finalize("completed")
+            tracker.log_summary()
+        self.last_metrics = tracker.to_dict()
 
         final_output = {
             **summary_result,

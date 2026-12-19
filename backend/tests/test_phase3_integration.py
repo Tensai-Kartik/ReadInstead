@@ -1,0 +1,427 @@
+"""
+Phase 3 Integration, Real MP4 Transcription & Production-Readiness Tests
+========================================================================
+Clearly distinguishes:
+1. Real config/bundle/health checks (actual repo files + FastAPI endpoints).
+2. Real FFmpeg + ffprobe + faster-whisper MP4 transcription tests (uses real audio/video containers).
+3. Mocked-Groq + in-memory-DB integration checks (restart checkpoint recovery, batched DB fetch, HTTP upload guards).
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = BACKEND_DIR.parent
+sys.path.insert(0, str(BACKEND_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import main as app_main
+import test_phase2_ai_pipeline as p2
+from services.groq_service import GroqKeyPoolManager, GroqOpenAIService
+from services.supabase_db import SupabaseDatabaseService
+
+
+# ---------------------------------------------------------------------------
+# 1. Deployment, Environment Hygiene, CORS & Health Checks
+# ---------------------------------------------------------------------------
+def test_env_examples_and_vercel_package_hygiene():
+    fe_env = (ROOT_DIR / "frontend" / ".env.example").read_text(encoding="utf-8")
+    assert "vrlkshomkjhxpnyqhrip" not in fe_env
+    assert "sb_publishable_" not in fe_env
+
+    root_pkg = json.loads((ROOT_DIR / "package.json").read_text(encoding="utf-8"))
+    assert "postinstall" not in root_pkg.get("scripts", {}), "Recursive postinstall breaks npm install --prefix frontend"
+
+    vercel_cfg = json.loads((ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
+    assert vercel_cfg.get("installCommand") == "npm install"
+
+    reqs = (BACKEND_DIR / "requirements.txt").read_text(encoding="utf-8")
+    assert "av>=11.0.0,<16.0.0" in reqs
+
+
+def test_cors_never_pairs_wildcard_with_credentials():
+    cors_mw = [m for m in app_main.app.user_middleware if m.cls.__name__ == "CORSMiddleware"]
+    assert len(cors_mw) == 1
+    opts = cors_mw[0].kwargs
+    if "*" in (opts.get("allow_origins") or []):
+        assert opts.get("allow_credentials") is False
+
+
+@pytest.mark.asyncio
+async def test_health_and_readiness_endpoints_truthful():
+    orig_client = app_main.db_service._client
+    orig_keys = list(app_main.groq_key_manager.keys)
+    try:
+        app_main.db_service._client = None
+        app_main.groq_key_manager.keys = []
+        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+            r_health = await ac.get("/health")
+            r_ready = await ac.get("/health/ready")
+            assert r_health.status_code == 200
+            h_body = r_health.json()
+            assert h_body["status"] == "degraded"
+            assert h_body["ready"] is False
+            assert h_body["database_connected"] is False
+            assert h_body["groq_configured"] is False
+            assert r_ready.status_code == 503
+
+        app_main.db_service._client = p2._FakeSupabaseClient()
+        app_main.groq_key_manager.keys = ["gsk_test_dummy"]
+        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+            r_health2 = await ac.get("/health")
+            r_ready2 = await ac.get("/health/ready")
+            assert r_health2.status_code == 200
+            assert r_health2.json()["status"] == "healthy"
+            assert r_health2.json()["ready"] is True
+            assert r_ready2.status_code == 200
+    finally:
+        app_main.db_service._client = orig_client
+        app_main.groq_key_manager.keys = orig_keys
+
+
+# ---------------------------------------------------------------------------
+# 2. Real FFmpeg + faster-whisper MP4 End-to-End & Edge Cases
+# ---------------------------------------------------------------------------
+def _synthesize_real_test_mp4s(tmp_dir: str):
+    """Creates real spoken, silent, and corrupt MP4 files on disk (Windows SAPI + FFmpeg)."""
+    wav_path = os.path.join(tmp_dir, "speech.wav")
+    ps1_path = os.path.join(tmp_dir, "tts.ps1")
+    speech_mp4 = os.path.join(tmp_dir, "speech.mp4")
+    silent_mp4 = os.path.join(tmp_dir, "silent.mp4")
+    corrupt_mp4 = os.path.join(tmp_dir, "corrupt.mp4")
+
+    with open(ps1_path, "w", encoding="utf-8") as f:
+        f.write(
+            "Add-Type -AssemblyName System.Speech\n"
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+            "$s.Rate = 0\n"
+            f"$s.SetOutputToWaveFile('{wav_path}')\n"
+            "$s.Speak('Welcome to this lecture on distributed consensus algorithms. First, Raft elects a single leader using randomized election timeouts. Second, quorum intersection requires a strict majority of nodes to commit log entries.')\n"
+            "$s.Dispose()\n"
+        )
+    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1_path], check=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=5", "-i", wav_path, "-shortest", "-c:v", "libx264", "-tune", "stillimage", "-c:a", "aac", "-b:a", "128k", speech_mp4],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=5:d=4", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "4", "-c:v", "libx264", "-c:a", "aac", silent_mp4],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    with open(corrupt_mp4, "wb") as f:
+        f.write(b"corrupt_not_an_mp4_header_1234567890")
+    return speech_mp4, silent_mp4, corrupt_mp4
+
+
+@pytest.mark.asyncio
+async def test_real_mp4_upload_whisper_caching_and_edge_cases():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe not installed")
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:
+        pytest.skip("faster-whisper not installed")
+
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    app_main.db_service._client = fake_db
+    call_log = []
+    factory, _ = p2._make_mock_groq_factory(call_log)
+
+    class _PatchedGroqSvc(GroqOpenAIService):
+        def __init__(self, pool_manager=None):
+            effective_pool = pool_manager if (pool_manager and pool_manager.keys) else GroqKeyPoolManager(["gsk_mock_1"])
+            super().__init__(pool_manager=effective_pool, client_factory=factory)
+            self.client.min_delay_seconds = 0.0
+
+    user_a = "11111111-1111-4111-8111-111111111111"
+    user_b = "22222222-2222-4222-8222-222222222222"
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir, \
+             patch.object(app_main, "GroqOpenAIService", _PatchedGroqSvc):
+            speech_mp4, silent_mp4, corrupt_mp4 = _synthesize_real_test_mp4s(tmp_dir)
+            speech_bytes = Path(speech_mp4).read_bytes()
+            silent_bytes = Path(silent_mp4).read_bytes()
+            corrupt_bytes = Path(corrupt_mp4).read_bytes()
+
+            async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+                # 1. Valid spoken MP4 via real FFmpeg + faster-whisper (mocked Groq for AI synthesis)
+                r_ok = await ac.post(
+                    "/api/process-file",
+                    data={"user_id": user_a},
+                    files={"file": ("consensus_lecture.mp4", speech_bytes, "video/mp4")},
+                )
+                assert r_ok.status_code == 200
+                body = r_ok.json()
+                assert body["performance"]["cache_hit"] is False
+                assert body["performance"]["transcript"]["source"].startswith("faster-whisper-")
+                assert body["performance"]["timings_s"]["transcription_s"] > 0
+                assert body["video"]["duration_seconds"] > 0
+                assert len(call_log) == 3
+
+                # 2. Same MP4 uploaded by User B -> SHA-256 cache hit (0 Whisper / 0 Groq calls)
+                r_hit = await ac.post(
+                    "/api/process-file",
+                    data={"user_id": user_b},
+                    files={"file": ("reupload.mp4", speech_bytes, "video/mp4")},
+                )
+                assert r_hit.status_code == 200
+                assert r_hit.json()["performance"]["cache_hit"] is True
+                assert len(call_log) == 3
+
+                # 3. Silent MP4 -> explicit 422 error (no hallucinated "You")
+                r_silent = await ac.post(
+                    "/api/process-file",
+                    files={"file": ("silent.mp4", silent_bytes, "video/mp4")},
+                )
+                assert r_silent.status_code == 422
+                assert "silent" in r_silent.json()["detail"].lower()
+
+                # 4. Corrupt MP4 -> explicit 422 error
+                r_corrupt = await ac.post(
+                    "/api/process-file",
+                    files={"file": ("corrupt.mp4", corrupt_bytes, "video/mp4")},
+                )
+                assert r_corrupt.status_code == 422
+
+                # 5. Unsupported extension (.txt) -> HTTP 415
+                r_unsup = await ac.post(
+                    "/api/process-file",
+                    files={"file": ("notes.txt", b"plain text", "text/plain")},
+                )
+                assert r_unsup.status_code == 415
+
+                # 6. Empty 0-byte upload -> HTTP 400
+                r_empty = await ac.post(
+                    "/api/process-file",
+                    files={"file": ("empty.mp4", b"", "video/mp4")},
+                )
+                assert r_empty.status_code == 400
+
+                # 7. Streaming size guard (> MAX_UPLOAD_BYTES) -> HTTP 400
+                with patch.object(app_main, "MAX_UPLOAD_BYTES", 1024):
+                    r_big = await ac.post(
+                        "/api/process-file",
+                        files={"file": ("huge.mp4", b"x" * 2048, "video/mp4")},
+                    )
+                    assert r_big.status_code == 400
+                    assert "threshold" in r_big.json()["detail"].lower()
+
+                # 8. Streaming SSE endpoint handles corrupt MP4 cleanly with step 3 error event
+                r_stream_bad = await ac.post(
+                    "/api/process-file-stream",
+                    files={"file": ("corrupt.mp4", corrupt_bytes, "video/mp4")},
+                )
+                assert r_stream_bad.status_code == 200
+                assert '"type": "error"' in r_stream_bad.text
+    finally:
+        app_main.db_service._client = orig_client
+
+
+# ---------------------------------------------------------------------------
+# 3. Batched DB History Query (Eliminating N+1 Queries)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_fetch_all_videos_batched_avoids_n_plus_one():
+    fake_db = p2._FakeSupabaseClient()
+    table_call_count = {"n": 0}
+    orig_table = fake_db.table
+
+    def _counting_table(name: str):
+        table_call_count["n"] += 1
+        return orig_table(name)
+
+    fake_db.table = _counting_table
+
+    db = SupabaseDatabaseService()
+    db._client = fake_db
+    user_a = "11111111-1111-4111-8111-111111111111"
+    user_b = "22222222-2222-4222-8222-222222222222"
+
+    for idx in range(8):
+        vid = await db.save_complete_video_payload(
+            {"youtube_id": f"batch_yt_{idx}", "title": f"Lecture {idx}", "duration": "05:00", "duration_seconds": 300},
+            "[00:00] Detailed transcript content covering distributed consensus, replication, and persistence.",
+            {
+                "executive_summary": f"Summary {idx} covering distributed consensus.",
+                "tldr": f"TLDR {idx}",
+                "detailed_notes": ["N1"],
+                "key_takeaways": ["K1"],
+                "important_concepts": [],
+                "chapter_timeline": [],
+                "mcqs": [],
+                "flashcards": [],
+            },
+            user_id=user_a,
+        )
+        if idx == 0:
+            await db.save_user_note(vid["id"], "User A secret note", user_a)
+            await db.save_user_note(vid["id"], "User B private note", user_b)
+
+    table_call_count["n"] = 0
+    videos_a = await db.fetch_all_videos(user_id=user_a)
+    assert len(videos_a) == 8
+    # 6 queries total (history + videos + summaries + questions + flashcards + notes), regardless of N=8!
+    assert table_call_count["n"] <= 7
+    notes_by_title = {v["title"]: v["personal_note"] for v in videos_a}
+    assert notes_by_title["Lecture 0"] == "User A secret note"
+    assert await db.fetch_all_videos(user_id=user_b) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Simulated Restart Checkpoint Recovery + Status Polling via YouTube ID
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_backend_restart_checkpoint_recovery_and_youtube_status_poll():
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    app_main.db_service._client = fake_db
+    app_main.job_manager._jobs.clear()
+    app_main.job_manager._jobs_by_video_id.clear()
+
+    transcript = p2._build_transcript(num_segments=60, words_per_seg=110, step_sec=30)
+    db = app_main.db_service
+
+    # Simulate an interrupted backend worker before restart: placeholder + 2 completed chunks
+    placeholder = await db.upsert_processing_video_placeholder(
+        {"youtube_id": "restartVid1", "title": "Restart Recovery Lecture", "duration": "30:00", "duration_seconds": 1800},
+        transcript,
+    )
+    vid_id = placeholder["id"]
+    from services.groq_service import TokenManager
+    expected_chunks = TokenManager.create_token_aware_chunks(transcript, 1800)
+    for c_idx in range(2):
+        await db.save_single_video_chunk(vid_id, {
+            **expected_chunks[c_idx],
+            "chunk_summary": f"Pre-restart checkpoint {c_idx}",
+            "key_points": ["Checkpointed point"],
+            "important_concepts": [],
+            "examples": [],
+            "processing_status": "completed",
+        })
+
+    call_log = []
+    factory, _ = p2._make_mock_groq_factory(call_log)
+    meta_mock = AsyncMock(return_value={"title": "Restart Recovery Lecture", "channel": "CS", "duration": "30:00", "duration_seconds": 1800, "thumbnail_url": "https://example.com/t.jpg"})
+    tr_mock = AsyncMock(return_value=transcript)
+
+    class _PatchedGroqSvc(GroqOpenAIService):
+        def __init__(self, pool_manager=None):
+            effective_pool = pool_manager if (pool_manager and pool_manager.keys) else GroqKeyPoolManager(["gsk_mock_1"])
+            super().__init__(pool_manager=effective_pool, client_factory=factory)
+            self.client.min_delay_seconds = 0.0
+
+    user_a = "11111111-1111-4111-8111-111111111111"
+    try:
+        with patch.object(app_main.whisper_service, "fetch_youtube_metadata", meta_mock), \
+             patch.object(app_main.whisper_service, "fetch_youtube_transcript", tr_mock), \
+             patch.object(app_main, "GroqOpenAIService", _PatchedGroqSvc):
+            async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+                # 1. Status poll by YouTube ID (before retry finishes) reports persisted progress 2/2
+                r_pre = await ac.get("/api/video-status/restartVid1", params={"user_id": user_a})
+                assert r_pre.status_code == 200
+                assert r_pre.json()["status"] == "processing"
+                assert r_pre.json()["completed_chunks"] == 2
+
+                # 2. Re-submit after restart -> skips chunks 0 and 1, completes pipeline
+                r_rec = await ac.post("/api/process-url", json={"url": "https://www.youtube.com/watch?v=restartVid1", "user_id": user_a})
+                assert r_rec.status_code == 200
+                rec_perf = r_rec.json()["performance"]
+                assert rec_perf["chunking"]["chunks_reused"] == 2
+                assert rec_perf["chunking"]["chunks_processed"] == len(expected_chunks) - 2
+
+                # 3. Post-completion status poll by YouTube ID returns completed + payload
+                r_post = await ac.get("/api/video-status/restartVid1", params={"user_id": user_a})
+                assert r_post.status_code == 200
+                assert r_post.json()["status"] == "completed"
+                assert r_post.json()["payload"]["video"]["id"] == vid_id
+    finally:
+        app_main.db_service._client = orig_client
+
+
+# ---------------------------------------------------------------------------
+# 5. Anti-Hallucination Chat Guard, Translation Cache Safety & Audio-Less Video
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_chat_acknowledges_missing_context_without_hallucinating():
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    app_main.db_service._client = fake_db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+            r = await ac.post(
+                "/api/chat-with-video",
+                json={"video_id": "nonexistent_vid", "query": "What did the speaker conclude?"},
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["sources"] == []
+            assert body["debug_info"]["intent"] == "missing_context"
+            assert "cannot answer without inventing details" in body["answer"].lower()
+    finally:
+        app_main.db_service._client = orig_client
+
+
+@pytest.mark.asyncio
+async def test_translation_fallback_is_not_cached_and_rag_respects_budget():
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    orig_keys = list(app_main.groq_key_manager.keys)
+    app_main.db_service._client = fake_db
+    app_main.groq_key_manager.keys = []
+    try:
+        summary_in = {
+            "executive_summary": "Original English executive summary.",
+            "tldr": "Short English TLDR.",
+            "detailed_notes": ["Point 1"],
+            "key_takeaways": ["Key 1"],
+            "important_concepts": [],
+            "chapter_timeline": [],
+        }
+        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+            r = await ac.post(
+                "/api/translate",
+                json={"video_id": "vid_tr_1", "target_language": "es", "summary_data": summary_in},
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["translated"] is False
+            assert body["summary"] == summary_in
+            # Untranslated English payload must NOT pollute the translations cache!
+            assert await app_main.db_service.get_translation("vid_tr_1", "es") is None
+    finally:
+        app_main.db_service._client = orig_client
+        app_main.groq_key_manager.keys = orig_keys
+
+
+@pytest.mark.asyncio
+async def test_video_without_audio_stream_rejected_explicitly():
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    with tempfile.TemporaryDirectory() as tmp:
+        no_audio_mp4 = os.path.join(tmp, "video_only.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=5:d=3", "-an", "-c:v", "libx264", no_audio_mp4],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        raw = Path(no_audio_mp4).read_bytes()
+        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
+            r = await ac.post("/api/process-file", files={"file": ("no_audio.mp4", raw, "video/mp4")})
+            assert r.status_code == 422
