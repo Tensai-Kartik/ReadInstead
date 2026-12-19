@@ -113,8 +113,142 @@ class LocalWhisperService:
             raise RuntimeError("No intelligible speech segments were detected: uploaded audio track is silent.")
         return pcm
 
-    async def transcribe_audio_file(self, file_path: str) -> str:
-        """Transcribes local audio/video file using FFmpeg + faster-whisper with timestamp formatting."""
+    async def _transcribe_via_groq_whisper(self, file_path: str, groq_pool: Any) -> str:
+        """
+        Cloud-safe zero-RAM-overhead transcription using FFmpeg audio validation/compression
+        + Groq hosted Whisper API (`whisper-large-v3-turbo`), avoiding 512MB Render OOM crashes.
+        """
+        t0 = time.perf_counter()
+        tracker = get_current_tracker()
+        loop = asyncio.get_event_loop()
+
+        # First validate container & silence via lightweight FFmpeg PCM decode
+        pcm = await loop.run_in_executor(None, self._extract_audio_pcm_via_ffmpeg, file_path)
+        audio_dur_s = int(round(len(pcm) / 16000.0)) if hasattr(pcm, "__len__") and not isinstance(pcm, str) else self.get_media_duration_seconds(file_path)
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("Audio transcription failed: ffmpeg binary is required for cloud audio compression.")
+
+        # Compress to compact 16kHz mono 32kbps MP3 (<24MB Groq upload limit even for 90+ min audio)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_mp3:
+            mp3_path = tmp_mp3.name
+
+        try:
+            proc = await loop.run_in_executor(
+                None,
+                lambda: subprocess.run(
+                    [
+                        ffmpeg_bin, "-y", "-nostdin", "-v", "error",
+                        "-i", file_path, "-vn", "-ac", "1", "-ar", "16000",
+                        "-b:a", "32k", "-f", "mp3", mp3_path,
+                    ],
+                    capture_output=True,
+                    timeout=300,
+                ),
+            )
+            if proc.returncode != 0 or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
+                err = proc.stderr.decode("utf-8", errors="ignore").strip() or "MP3 compression failed"
+                raise RuntimeError(f"Audio extraction failed: {err}")
+
+            from openai import AsyncOpenAI
+            keys = list(getattr(groq_pool, "keys", []) or [])
+            if not keys:
+                raise RuntimeError("No Groq API keys available for cloud audio transcription.")
+
+            last_err = None
+            transcription = None
+            for _ in range(len(keys)):
+                api_key = await groq_pool.get_next_key()
+                if not api_key:
+                    continue
+                client = AsyncOpenAI(base_url="https://api.groq.com/openai/v1", api_key=api_key, timeout=120.0)
+                try:
+                    with open(mp3_path, "rb") as audio_fh:
+                        transcription = await client.audio.transcriptions.create(
+                            file=(os.path.basename(mp3_path), audio_fh),
+                            model="whisper-large-v3-turbo",
+                            response_format="verbose_json",
+                        )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning(f"Groq Whisper key attempt failed: {exc}")
+                finally:
+                    try:
+                        await client.close()
+                    except Exception:
+                        pass
+
+            if transcription is None:
+                raise RuntimeError(f"Cloud Whisper transcription failed: {last_err}")
+
+            segments = getattr(transcription, "segments", None)
+            if segments is None and isinstance(transcription, dict):
+                segments = transcription.get("segments")
+
+            blocks = []
+            last_end_s = audio_dur_s
+            if segments:
+                for seg in segments:
+                    start_val = seg.get("start", 0) if isinstance(seg, dict) else getattr(seg, "start", 0)
+                    end_val = seg.get("end", start_val) if isinstance(seg, dict) else getattr(seg, "end", start_val)
+                    txt_val = seg.get("text", "") if isinstance(seg, dict) else getattr(seg, "text", "")
+                    start_sec = max(0, int(start_val or 0))
+                    last_end_s = max(last_end_s, int(end_val or start_sec))
+                    clean_txt = str(txt_val).strip()
+                    if clean_txt:
+                        blocks.append(f"[{self.format_duration(start_sec)}] {clean_txt}")
+            else:
+                raw_txt = getattr(transcription, "text", "") if not isinstance(transcription, dict) else transcription.get("text", "")
+                if raw_txt and str(raw_txt).strip():
+                    blocks.append(f"[00:00] {str(raw_txt).strip()}")
+
+            if not blocks:
+                raise RuntimeError("No intelligible speech segments were detected in the uploaded audio file.")
+
+            result = " ".join(blocks)
+            elapsed = time.perf_counter() - t0
+            wc = len(result.split())
+            resolved_dur_s = max(audio_dur_s, last_end_s)
+            self.last_transcript_metrics = {
+                "source": "groq-whisper-large-v3-turbo",
+                "is_fallback": False,
+                "transcription_s": round(elapsed, 6),
+                "audio_duration_s": resolved_dur_s,
+                "word_count": wc,
+            }
+            if tracker:
+                tracker.transcription_time_s += elapsed
+                tracker.transcript_source = "groq-whisper-large-v3-turbo"
+                tracker.transcript_is_fallback = False
+                tracker.transcript_word_count = wc
+                tracker.transcript_char_count = len(result)
+                if resolved_dur_s > 0:
+                    tracker.video_duration_seconds = resolved_dur_s
+            return result
+        finally:
+            if os.path.exists(mp3_path):
+                try:
+                    os.remove(mp3_path)
+                except OSError:
+                    pass
+
+    async def transcribe_audio_file(self, file_path: str, groq_pool: Optional[Any] = None) -> str:
+        """
+        Transcribes local audio/video file.
+        - On memory-constrained cloud hosts (RENDER=true / USE_GROQ_WHISPER=true) with Groq keys,
+          uses FFmpeg + Groq hosted `whisper-large-v3-turbo` (~0 MB ML RAM, avoids 512MB OOM).
+        - Otherwise uses local FFmpeg + `faster-whisper`.
+        """
+        use_groq_whisper = bool(
+            groq_pool
+            and getattr(groq_pool, "keys", None)
+            and (os.environ.get("RENDER") or os.environ.get("USE_GROQ_WHISPER", "").lower() in ("1", "true", "yes"))
+        )
+        if use_groq_whisper:
+            return await self._transcribe_via_groq_whisper(file_path, groq_pool)
+
         t0 = time.perf_counter()
         tracker = get_current_tracker()
         model = self._get_model()
@@ -291,7 +425,9 @@ class LocalWhisperService:
                         'no_warnings': True,
                         'skip_download': True,
                         'ignore_no_formats_error': True,
-                        'socket_timeout': 6,
+                        'retries': 0,
+                        'extractor_retries': 0,
+                        'socket_timeout': 5,
                     }
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info = ydl.extract_info(f"https://www.youtube.com/watch?v={youtube_id}", download=False)
@@ -464,7 +600,9 @@ class LocalWhisperService:
                     'outtmpl': os.path.join(tmpdir, 'sub'),
                     'quiet': True,
                     'no_warnings': True,
-                    'socket_timeout': 6,
+                    'retries': 0,
+                    'extractor_retries': 0,
+                    'socket_timeout': 5,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([f"https://www.youtube.com/watch?v={youtube_id}"])

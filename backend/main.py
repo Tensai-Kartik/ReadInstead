@@ -749,10 +749,17 @@ async def process_file_stream_endpoint(
             probed_duration_sec = whisper_service.get_media_duration_seconds(tmp_path)
             yield f"data: {json.dumps({'type': 'progress', 'step_id': 2, 'status': 'completed', 'progress': 30, 'message': 'Audio stream ready'})}\n\n"
 
-            # STEP 3: Generating Transcript
-            yield f"data: {json.dumps({'type': 'progress', 'step_id': 3, 'status': 'in_progress', 'progress': 35, 'message': 'Running FFmpeg + faster-whisper acoustic tokenization...'})}\n\n"
+            # STEP 3: Generating Transcript (with SSE keepalives during ASR)
+            pool = GroqKeyPoolManager([groq_api_key]) if groq_api_key else groq_key_manager
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 3, 'status': 'in_progress', 'progress': 35, 'message': 'Running Whisper speech acoustic tokenization...'})}\n\n"
             try:
-                transcript = await whisper_service.transcribe_audio_file(tmp_path)
+                asr_task = asyncio.create_task(whisper_service.transcribe_audio_file(tmp_path, groq_pool=pool))
+                while not asr_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(asr_task), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                transcript = await asr_task
             except RuntimeError as rte:
                 tracker.finalize("failed", "WhisperRuntimeError")
                 tracker.log_summary()
@@ -783,7 +790,6 @@ async def process_file_stream_endpoint(
 
             # STEP 5: Generating Summary
             yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': 60, 'message': f'Processing {total_sections} section(s) with Groq AI...'})}\n\n"
-            pool = GroqKeyPoolManager([groq_api_key]) if groq_api_key else groq_key_manager
             service = GroqOpenAIService(pool_manager=pool)
             
             progress_queue = asyncio.Queue()
@@ -921,8 +927,9 @@ async def process_mp4_file(
                 await db_service.delete_video_by_file_hash(file_hash)
 
         probed_duration_sec = whisper_service.get_media_duration_seconds(tmp_path)
+        pool = GroqKeyPoolManager([groq_api_key]) if groq_api_key else groq_key_manager
         try:
-            transcript = await whisper_service.transcribe_audio_file(tmp_path)
+            transcript = await whisper_service.transcribe_audio_file(tmp_path, groq_pool=pool)
         except RuntimeError as rte:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -945,7 +952,6 @@ async def process_mp4_file(
         duration_str = whisper_service.format_duration(duration_sec)
         tracker.video_duration_seconds = duration_sec
 
-        pool = GroqKeyPoolManager([groq_api_key]) if groq_api_key else groq_key_manager
         service = GroqOpenAIService(pool_manager=pool)
         
         # HIERARCHICAL LLM REQUEST

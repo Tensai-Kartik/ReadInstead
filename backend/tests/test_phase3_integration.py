@@ -468,3 +468,43 @@ async def test_youtube_duration_derived_from_real_transcript_when_metadata_block
                 assert body["video"]["duration_seconds"] == 285  # last ts 04:30 (270s) + 15s
     finally:
         app_main.db_service._client = orig_client
+
+
+@pytest.mark.asyncio
+async def test_render_cloud_mode_uses_groq_whisper_without_loading_local_model():
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    from services.whisper_service import LocalWhisperService
+
+    ws = LocalWhisperService(model_size="base")
+    pool = GroqKeyPoolManager(["gsk_mock_cloud_1"])
+
+    async def _fake_groq_create(**kwargs):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            segments=[
+                SimpleNamespace(start=0.0, end=5.0, text="Distributed consensus uses Raft leader election."),
+                SimpleNamespace(start=5.5, end=10.0, text="Quorum intersection ensures safety."),
+            ]
+        )
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs):
+            from types import SimpleNamespace
+            self.audio = SimpleNamespace(
+                transcriptions=SimpleNamespace(create=AsyncMock(side_effect=_fake_groq_create))
+            )
+
+        async def close(self):
+            return None
+
+    with tempfile.TemporaryDirectory() as tmp_dir, \
+         patch.dict(os.environ, {"RENDER": "true"}), \
+         patch.object(ws, "_get_model", side_effect=AssertionError("Local faster-whisper must NOT load under RENDER=true")), \
+         patch("openai.AsyncOpenAI", _FakeOpenAI):
+        speech_mp4, _, _ = _synthesize_real_test_mp4s(tmp_dir)
+        transcript = await ws.transcribe_audio_file(speech_mp4, groq_pool=pool)
+
+    assert "[00:00] Distributed consensus uses Raft leader election." in transcript
+    assert "[00:05] Quorum intersection ensures safety." in transcript
+    assert ws.last_transcript_metrics["source"] == "groq-whisper-large-v3-turbo"
