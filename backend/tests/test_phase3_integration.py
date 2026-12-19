@@ -48,6 +48,9 @@ def test_env_examples_and_vercel_package_hygiene():
     reqs = (BACKEND_DIR / "requirements.txt").read_text(encoding="utf-8")
     assert "av>=11.0.0,<16.0.0" in reqs
 
+    main_src = (BACKEND_DIR / "main.py").read_text(encoding="utf-8")
+    assert "_BACKEND_ENV_PATH = Path(__file__).resolve().parent / \".env\"" in main_src
+
 
 def test_cors_never_pairs_wildcard_with_credentials():
     cors_mw = [m for m in app_main.app.user_middleware if m.cls.__name__ == "CORSMiddleware"]

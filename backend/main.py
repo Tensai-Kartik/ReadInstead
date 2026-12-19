@@ -7,11 +7,18 @@ import logging
 import asyncio
 import json
 import datetime
+from pathlib import Path
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any, List
+
+_BACKEND_ENV_PATH = Path(__file__).resolve().parent / ".env"
+if _BACKEND_ENV_PATH.exists():
+    load_dotenv(dotenv_path=_BACKEND_ENV_PATH, override=False)
+load_dotenv(override=False)
 
 from services.whisper_service import LocalWhisperService
 from services.groq_service import GroqOpenAIService, GroqKeyPoolManager
