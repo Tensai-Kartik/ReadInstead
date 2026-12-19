@@ -4,6 +4,24 @@ import { getApiUrl, getBackendUrl, isBackendConfigured, isLiveProduction } from 
 import { wakeUpRenderBackend } from './backendHealth';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
+/**
+ * Performs fetch against the configured backend URL and, on live deployments,
+ * automatically falls back to Vercel's same-origin proxy path if direct cross-origin
+ * HTTP/2 connections to Render are reset by the browser or network.
+ */
+async function fetchWithProxyFallback(path: string, init?: RequestInit): Promise<Response> {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const directUrl = getApiUrl(cleanPath);
+  try {
+    return await fetch(directUrl, init);
+  } catch (err) {
+    if (isLiveProduction() && directUrl !== cleanPath) {
+      return await fetch(cleanPath, init);
+    }
+    throw err;
+  }
+}
+
 async function getAuthHeaders(): Promise<Record<string, string>> {
   if (!isSupabaseConfigured()) return {};
   try {
@@ -23,8 +41,8 @@ async function pollVideoStatusUntilComplete(
   maxAttempts: number = 15
 ): Promise<any | null> {
   const authHeaders = await getAuthHeaders();
-  const statusBase = getApiUrl(`/api/video-status/${encodeURIComponent(youtubeId)}`);
-  const statusUrl = userId ? `${statusBase}?user_id=${encodeURIComponent(userId)}` : statusBase;
+  const path = `/api/video-status/${encodeURIComponent(youtubeId)}`;
+  const statusUrl = userId ? `${path}?user_id=${encodeURIComponent(userId)}` : path;
   steps[4].status = 'in_progress';
   steps[4].description = 'Checking backend processing status...';
   if (onProgress) onProgress([...steps], 72);
@@ -32,7 +50,7 @@ async function pollVideoStatusUntilComplete(
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await new Promise((r) => setTimeout(r, attempt === 0 ? 500 : 2500));
     try {
-      const pollRes = await fetch(statusUrl, { headers: { ...authHeaders } });
+      const pollRes = await fetchWithProxyFallback(statusUrl, { headers: { ...authHeaders } });
       if (!pollRes.ok) continue;
       const pollJson = await pollRes.json();
       if (pollJson.status === 'completed' && pollJson.payload) {
@@ -169,9 +187,9 @@ export async function processVideoPipeline(
   steps[0].status = 'in_progress';
   if (onProgress) onProgress([...steps], 5);
 
-  const streamEndpoint = isFile
-    ? getApiUrl('/api/process-file-stream')
-    : getApiUrl('/api/process-url-stream');
+  const streamPath = isFile
+    ? '/api/process-file-stream'
+    : '/api/process-url-stream';
 
   let response: Response | undefined;
   const authHeaders = await getAuthHeaders();
@@ -181,13 +199,13 @@ export async function processVideoPipeline(
       const formData = new FormData();
       formData.append('file', urlOrFile);
       if (userId) formData.append('user_id', userId);
-      return await fetch(streamEndpoint, {
+      return await fetchWithProxyFallback(streamPath, {
         method: 'POST',
         headers: { ...authHeaders },
         body: formData,
       });
     }
-    return await fetch(streamEndpoint, {
+    return await fetchWithProxyFallback(streamPath, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
@@ -225,7 +243,7 @@ export async function processVideoPipeline(
     if (!response && !isFile && isUrl && youtubeId && configured) {
       try {
         await new Promise((r) => setTimeout(r, 1500));
-        const asyncRes = await fetch(getApiUrl('/api/process-url-async'), {
+        const asyncRes = await fetchWithProxyFallback('/api/process-url-async', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({ url: urlOrTitle, user_id: userId }),
@@ -381,10 +399,9 @@ export async function sendChatMessage(
   contextHint?: string,
   userId?: string
 ): Promise<{ answer: string; sources: RAGSource[] }> {
-  const endpoint = getApiUrl('/api/chat-with-video');
   try {
     const authHeaders = await getAuthHeaders();
-    const response = await fetch(endpoint, {
+    const response = await fetchWithProxyFallback('/api/chat-with-video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
@@ -428,11 +445,10 @@ export async function fetchChatHistory(
 ): Promise<RAGChatMessage[]> {
   if (!userId) return [];
   const path = `/api/chat-history/${videoId}?user_id=${encodeURIComponent(userId)}`;
-  const endpoint = getApiUrl(path);
 
   try {
     const authHeaders = await getAuthHeaders();
-    const response = await fetch(endpoint, { headers: { ...authHeaders } });
+    const response = await fetchWithProxyFallback(path, { headers: { ...authHeaders } });
     if (response.ok) {
       const data = await response.json();
       if (Array.isArray(data.history) && data.history.length > 0) {
@@ -456,13 +472,12 @@ export async function fetchChatHistory(
 export async function fetchUserHistory(userId?: string): Promise<ProcessedVideo[]> {
   if (!userId) return [];
   const path = `/api/videos?user_id=${encodeURIComponent(userId)}`;
-  const endpoint = getApiUrl(path);
 
   const authHeaders = await getAuthHeaders();
   const delaysMs = [2500, 5000, 8000];
   for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
     try {
-      const response = await fetch(endpoint, { headers: { ...authHeaders } });
+      const response = await fetchWithProxyFallback(path, { headers: { ...authHeaders } });
       if (response.ok) {
         const data = await response.json();
         if (Array.isArray(data.videos)) {
@@ -485,10 +500,9 @@ export async function deleteVideoFromHistory(videoId: string, userId?: string): 
   const path = userId
     ? `/api/videos/${videoId}?user_id=${encodeURIComponent(userId)}`
     : `/api/videos/${videoId}`;
-  const endpoint = getApiUrl(path);
   try {
     const authHeaders = await getAuthHeaders();
-    const response = await fetch(endpoint, { method: 'DELETE', headers: { ...authHeaders } });
+    const response = await fetchWithProxyFallback(path, { method: 'DELETE', headers: { ...authHeaders } });
     if (response.ok) {
       return true;
     }
@@ -500,10 +514,9 @@ export async function deleteVideoFromHistory(videoId: string, userId?: string): 
 
 export async function savePersonalNote(videoId: string, content: string, userId?: string): Promise<boolean> {
   if (!userId) return false;
-  const endpoint = getApiUrl('/api/save-note');
   try {
     const authHeaders = await getAuthHeaders();
-    const response = await fetch(endpoint, {
+    const response = await fetchWithProxyFallback('/api/save-note', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ video_id: videoId, content, user_id: userId }),

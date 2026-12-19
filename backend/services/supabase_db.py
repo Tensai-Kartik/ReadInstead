@@ -61,12 +61,13 @@ class SupabaseDatabaseService:
         return self._client
 
     async def verify_jwt_user(self, token: str) -> Optional[str]:
-        """Verifies a Supabase Bearer JWT and returns the authenticated user's UUID."""
+        """Verifies a Supabase Bearer JWT off the event loop and returns the authenticated user's UUID."""
         client = self._get_client()
         if not client or not token:
             return None
         try:
-            user_resp = client.auth.get_user(token)
+            import asyncio
+            user_resp = await asyncio.to_thread(client.auth.get_user, token)
             user_obj = getattr(user_resp, "user", None)
             uid = getattr(user_obj, "id", None) if user_obj else None
             return normalize_user_id(uid)

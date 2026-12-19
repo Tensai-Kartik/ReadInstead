@@ -8,6 +8,17 @@
     }
   ],
   "rewrites": [
+    { "source": "/api/process-:path*", "destination": "https://readinstead.onrender.com/api/process-:path*" },
+    { "source": "/api/video-status/:path*", "destination": "https://readinstead.onrender.com/api/video-status/:path*" },
+    { "source": "/api/videos/:path*", "destination": "https://readinstead.onrender.com/api/videos/:path*" },
+    { "source": "/api/videos", "destination": "https://readinstead.onrender.com/api/videos" },
+    { "source": "/api/history", "destination": "https://readinstead.onrender.com/api/history" },
+    { "source": "/api/save-note", "destination": "https://readinstead.onrender.com/api/save-note" },
+    { "source": "/api/quiz-:path*", "destination": "https://readinstead.onrender.com/api/quiz-:path*" },
+    { "source": "/api/chat-:path*", "destination": "https://readinstead.onrender.com/api/chat-:path*" },
+    { "source": "/api/translate:path*", "destination": "https://readinstead.onrender.com/api/translate:path*" },
+    { "source": "/health/:path*", "destination": "https://readinstead.onrender.com/health/:path*" },
+    { "source": "/health", "destination": "https://readinstead.onrender.com/health" },
     {
       "source": "/((?!api/).*)",
       "destination": "/index.html"

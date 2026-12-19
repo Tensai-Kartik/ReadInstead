@@ -28,20 +28,32 @@ export async function checkBackendConnection(targetUrl?: string): Promise<Backen
     };
   }
 
+  const tryHealthFetch = async (healthEndpoint: string, timeoutMs: number): Promise<Response> => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(healthEndpoint, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { 'Accept': 'application/json' },
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
   const startTime = performance.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 12000); // 12 second timeout
-
   try {
-    const res = await fetch(`${url}/health`, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: {
-        'Accept': 'application/json',
-      },
-    });
-
-    clearTimeout(timeoutId);
+    let res: Response;
+    try {
+      res = await tryHealthFetch(`${url}/health`, 12000);
+    } catch (directErr) {
+      if (isLiveProduction() && url) {
+        res = await tryHealthFetch('/health', 12000);
+      } else {
+        throw directErr;
+      }
+    }
     const latencyMs = Math.round(performance.now() - startTime);
 
     if (res.ok) {
@@ -65,7 +77,6 @@ export async function checkBackendConnection(targetUrl?: string): Promise<Backen
       };
     }
   } catch (err: any) {
-    clearTimeout(timeoutId);
     const isTimeout = err.name === 'AbortError';
     return {
       status: isTimeout ? 'sleeping' : 'offline',
@@ -102,27 +113,36 @@ export async function wakeUpRenderBackend(
       );
     }
 
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
 
-      const startTime = performance.now();
-      const res = await fetch(`${url}/health`, {
-        method: 'GET',
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const latencyMs = Math.round(performance.now() - startTime);
-        if (onProgress) {
-          onProgress(maxAttempts, maxAttempts, 'Backend is online and ready!');
+        const startTime = performance.now();
+        let res: Response;
+        try {
+          res = await fetch(`${url}/health`, {
+            method: 'GET',
+            signal: controller.signal,
+          });
+        } catch (directErr) {
+          if (isLiveProduction() && url) {
+            res = await fetch('/health', { method: 'GET', signal: controller.signal });
+          } else {
+            throw directErr;
+          }
         }
-        return { success: true, latencyMs };
+        clearTimeout(timeoutId);
+
+        if (res.ok) {
+          const latencyMs = Math.round(performance.now() - startTime);
+          if (onProgress) {
+            onProgress(maxAttempts, maxAttempts, 'Backend is online and ready!');
+          }
+          return { success: true, latencyMs };
+        }
+      } catch {
+        // Still waking up, wait and retry
       }
-    } catch {
-      // Still waking up, wait and retry
-    }
 
     if (attempt < maxAttempts) {
       await new Promise((resolve) => setTimeout(resolve, intervalMs));

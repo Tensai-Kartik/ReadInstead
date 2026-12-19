@@ -98,7 +98,11 @@ const MainAppContent: React.FC = () => {
       lastPing = now;
       try {
         const endpoint = getApiUrl('/health');
-        fetch(endpoint, { method: 'GET', keepalive: true }).catch(() => {});
+        fetch(endpoint, { method: 'GET' }).catch(() => {
+          if (endpoint !== '/health' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+            fetch('/health', { method: 'GET' }).catch(() => {});
+          }
+        });
       } catch {}
     };
 
