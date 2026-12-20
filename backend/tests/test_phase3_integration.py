@@ -593,3 +593,100 @@ async def test_failed_async_youtube_job_reports_failed_status():
     assert snap is not None
     assert snap["status"] == "failed"
     assert "Unable to retrieve captions" in snap["error"]
+
+
+@pytest.mark.asyncio
+async def test_supadata_transcript_api_fallback_with_mock():
+    from services.whisper_service import LocalWhisperService
+
+    ws = LocalWhisperService()
+    supadata_resp = json.dumps({
+        "lang": "en",
+        "content": [
+            {"text": "In this neural network walkthrough we examine", "offset": 0, "duration": 3000},
+            {"text": "how gradient descent updates weights across hidden layers efficiently.", "offset": 12000, "duration": 4000},
+        ],
+    }).encode("utf-8")
+
+    class _FakeResp:
+        status = 200
+        def read(self):
+            return supadata_resp
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    with patch.dict(os.environ, {"SUPADATA_API_KEY": "sd_test_key_123"}), \
+         patch.object(ws, "_fetch_youtube_transcript_api_sync", return_value=None), \
+         patch.object(ws, "_fetch_ytdlp_subtitles_sync", return_value=None), \
+         patch("urllib.request.urlopen", return_value=_FakeResp()) as mock_open:
+        res = await ws.fetch_youtube_transcript("blockedVid01")
+
+    assert res is not None
+    assert "[00:00] In this neural network walkthrough we examine" in res
+    assert "[00:12] how gradient descent updates weights across hidden layers efficiently." in res
+    assert ws.last_transcript_metrics["source"] == "supadata-transcript-api"
+    req_arg = mock_open.call_args[0][0]
+    assert "api.supadata.ai/v1/transcript" in req_arg.full_url
+    assert req_arg.get_header("X-api-key") == "sd_test_key_123"
+
+
+@pytest.mark.asyncio
+async def test_process_transcript_endpoint_normalizes_and_caches():
+    fake_db = p2._FakeSupabaseClient()
+    orig_client = app_main.db_service._client
+    app_main.db_service._client = fake_db
+
+    pasted = (
+        "0:00\n"
+        "Welcome to systems programming where virtual memory maps virtual addresses cleanly.\n"
+        "0:45\n"
+        "Page tables translate virtual pages to physical frames using the translation lookaside buffer.\n"
+    )
+    fake_llm = {
+        "executive_summary": "This lecture explains virtual memory and page table translation using a TLB.",
+        "tldr": "Virtual memory uses page tables and TLB lookups.",
+        "detailed_notes": [{"section_title": "Virtual Memory", "content": "Maps virtual addresses to frames.", "timestamp": "00:00"}],
+        "key_takeaways": ["Page tables translate addresses", "TLB caches recent translations"],
+        "important_concepts": [{"term": "TLB", "definition": "Translation lookaside buffer cache"}],
+        "chapter_timeline": [{"timestamp": "00:00", "title": "Intro", "description": "Virtual memory basics"}],
+        "mcqs": [
+            {"id": "q1", "type": "MCQs", "difficulty": "Easy", "question": "What does TLB stand for?", "options": ["Translation Lookaside Buffer", "B", "C", "D"], "correct_answer": "Translation Lookaside Buffer", "timestamp": "00:45"},
+            {"id": "q2", "type": "MCQs", "difficulty": "Medium", "question": "What maps virtual pages?", "options": ["Page tables", "B", "C", "D"], "correct_answer": "Page tables", "timestamp": "00:45"},
+        ],
+        "short_answer_questions": [],
+        "long_answer_questions": [],
+        "fill_in_the_blanks": [],
+        "true_false_questions": [],
+        "flashcards": [
+            {"id": "f1", "front": "Page table", "back": "Maps virtual pages to physical frames.", "timestamp": "00:45"},
+            {"id": "f2", "front": "TLB", "back": "Hardware cache for page translations.", "timestamp": "00:45"},
+        ],
+    }
+
+    transport = ASGITransport(app=app_main.app)
+    try:
+        with patch.object(app_main.GroqOpenAIService, "generate_all_learning_materials", new=AsyncMock(return_value=fake_llm)) as mock_gen:
+            async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                r1 = await ac.post(
+                    "/api/process-transcript",
+                    json={"transcript": pasted, "title": "Virtual Memory Lecture", "user_id": "11111111-1111-4111-8111-111111111111"},
+                )
+                assert r1.status_code == 200
+                d1 = r1.json()
+                assert d1["video"]["title"] == "Virtual Memory Lecture"
+                assert d1["video"]["duration_seconds"] == 60
+                assert d1["performance"]["cache_hit"] is False
+                assert mock_gen.await_count == 1
+
+                r2 = await ac.post(
+                    "/api/process-transcript",
+                    json={"transcript": pasted, "title": "Virtual Memory Lecture", "user_id": "22222222-2222-4222-8222-222222222222"},
+                )
+                assert r2.status_code == 200
+                d2 = r2.json()
+                assert d2["performance"]["cache_hit"] is True
+                assert mock_gen.await_count == 1
+    finally:
+        app_main.db_service._client = orig_client

@@ -1,4 +1,4 @@
-import { ProcessedVideo, ProcessingStep, RAGChatMessage, RAGSource } from '../types';
+import { ProcessedVideo, ProcessingStep, RAGChatMessage, RAGSource, TranscriptSubmission } from '../types';
 import { extractYouTubeId } from '../lib/utils';
 import { getApiUrl, getBackendUrl, isBackendConfigured, isLiveProduction } from '../lib/config';
 import { wakeUpRenderBackend } from './backendHealth';
@@ -169,36 +169,55 @@ export const INITIAL_PROCESSING_STEPS: ProcessingStep[] = [
 ];
 
 export async function processVideoPipeline(
-  urlOrFile: string | File,
+  urlOrFile: string | File | TranscriptSubmission,
   onProgress?: (steps: ProcessingStep[], overallPercentage: number) => void,
   userId?: string
 ): Promise<ProcessedVideo> {
   const steps: ProcessingStep[] = JSON.parse(JSON.stringify(INITIAL_PROCESSING_STEPS));
-  const isFile = typeof urlOrFile !== 'string';
-  const urlOrTitle = isFile ? urlOrFile.name : urlOrFile;
-  const isUrl = !isFile && (urlOrTitle.startsWith('http://') || urlOrTitle.startsWith('https://'));
-  const youtubeId = isUrl ? extractYouTubeId(urlOrTitle) : null;
+  const fileInput: File | null = urlOrFile instanceof File ? urlOrFile : null;
+  const transcriptInput: TranscriptSubmission | null =
+    !fileInput && typeof urlOrFile === 'object' && urlOrFile !== null && 'transcript' in urlOrFile
+      ? urlOrFile
+      : null;
+  const urlInput: string = typeof urlOrFile === 'string' ? urlOrFile : '';
+
+  const isFile = Boolean(fileInput);
+  const urlOrTitle: string = fileInput
+    ? fileInput.name
+    : transcriptInput
+      ? (transcriptInput.title?.trim() || 'Pasted Transcript Study Guide')
+      : urlInput;
+  const isUrl = Boolean(urlInput) && (urlInput.startsWith('http://') || urlInput.startsWith('https://'));
+  const youtubeId = isUrl
+    ? extractYouTubeId(urlInput)
+    : transcriptInput?.youtubeUrl
+      ? extractYouTubeId(transcriptInput.youtubeUrl)
+      : null;
   const videoId = youtubeId || `upload_${Date.now()}`;
-  const videoTitle = isUrl
-    ? (urlOrTitle.includes('watch') ? 'Educational Video' : 'AI & Video Lecture')
-    : urlOrTitle.replace(/\.[^/.]+$/, "");
+  const videoTitle = transcriptInput
+    ? urlOrTitle
+    : isUrl
+      ? (urlInput.includes('watch') ? 'Educational Video' : 'AI & Video Lecture')
+      : urlOrTitle.replace(/\.[^/.]+$/, "");
 
   // Update initial step state
   steps[0].status = 'in_progress';
   if (onProgress) onProgress([...steps], 5);
 
-  const streamPath = isFile
+  const streamPath = fileInput
     ? '/api/process-file-stream'
-    : '/api/process-url-stream';
+    : transcriptInput
+      ? '/api/process-transcript-stream'
+      : '/api/process-url-stream';
 
   let response: Response | undefined;
   const authHeaders = await getAuthHeaders();
 
   const sendDirectStreamRequest = async (): Promise<Response> => {
     const streamUrl = getApiUrl(streamPath);
-    if (isFile) {
+    if (fileInput) {
       const formData = new FormData();
-      formData.append('file', urlOrFile);
+      formData.append('file', fileInput);
       if (userId) formData.append('user_id', userId);
       return await fetch(streamUrl, {
         method: 'POST',
@@ -206,11 +225,23 @@ export async function processVideoPipeline(
         body: formData,
       });
     }
+    if (transcriptInput) {
+      return await fetch(streamUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          transcript: transcriptInput.transcript,
+          title: transcriptInput.title || undefined,
+          youtube_url: transcriptInput.youtubeUrl || undefined,
+          user_id: userId,
+        }),
+      });
+    }
     return await fetch(streamUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
-        url: urlOrTitle,
+        url: urlInput,
         user_id: userId,
       }),
     });
@@ -265,11 +296,33 @@ export async function processVideoPipeline(
       } catch {}
     }
 
+    // Fallback for pasted transcripts over Vercel serverless proxy
+    if (!response && transcriptInput && isLiveProduction()) {
+      try {
+        const proxyTranscriptRes = await fetchWithProxyFallback('/api/process-transcript', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            transcript: transcriptInput.transcript,
+            title: transcriptInput.title || undefined,
+            youtube_url: transcriptInput.youtubeUrl || undefined,
+            user_id: userId,
+          }),
+        });
+        if (proxyTranscriptRes.ok) {
+          const jsonPayload = await proxyTranscriptRes.json();
+          steps.forEach((s) => (s.status = 'completed'));
+          if (onProgress) onProgress([...steps], 100);
+          return normalizeProcessedPayload(jsonPayload, videoId, videoTitle, transcriptInput.youtubeUrl || '', userId);
+        }
+      } catch {}
+    }
+
     // Fallback for small uploaded files (<= 4MB) over Vercel serverless proxy
-    if (!response && isFile && urlOrFile.size <= 4 * 1024 * 1024 && isLiveProduction()) {
+    if (!response && fileInput && fileInput.size <= 4 * 1024 * 1024 && isLiveProduction()) {
       try {
         const formData = new FormData();
-        formData.append('file', urlOrFile);
+        formData.append('file', fileInput);
         if (userId) formData.append('user_id', userId);
         const proxyFileRes = await fetch('/api/backend?path=%2Fapi%2Fprocess-file', {
           method: 'POST',

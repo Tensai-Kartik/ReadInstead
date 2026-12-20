@@ -877,12 +877,156 @@ class LocalWhisperService:
             logger.debug(f"Player API subtitle extraction note for {youtube_id}: {e}")
         return None
 
+    def _parse_timestamp_token(self, ts_token: str) -> int:
+        parts = [int(p) for p in ts_token.strip().split(":") if p.isdigit()]
+        if len(parts) == 2:
+            return parts[0] * 60 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        return 0
+
+    def normalize_pasted_transcript(self, raw_text: str) -> tuple[str, int]:
+        """
+        Normalizes user-pasted transcripts (YouTube 'Show transcript' copy-paste,
+        VTT/SRT captions, [MM:SS] blocks, or plain prose) into [MM:SS] blocks
+        and computes the resolved/estimated duration in seconds.
+        """
+        text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not text:
+            return "", 0
+
+        lines = text.split("\n")
+        blocks: List[str] = []
+        pending_ts: Optional[int] = None
+        last_line: Optional[str] = None
+        max_ts = 0
+
+        vtt_arrow_re = re.compile(r'^(?:\d{1,2}:)?(\d{1,2}:\d{2})[\.,]\d+\s*-->')
+        standalone_ts_re = re.compile(r'^\[?((?:\d{1,2}:)?\d{1,2}:\d{2})\]?$')
+        inline_ts_re = re.compile(r'^\[?((?:\d{1,2}:)?\d{1,2}:\d{2})\]?\s+(.+)$')
+
+        for raw_line in lines:
+            line = re.sub(r'<[^>]+>', '', raw_line).strip()
+            if not line or line.startswith(('WEBVTT', 'Kind:', 'Language:', 'NOTE')):
+                continue
+            if line.isdigit():
+                continue
+
+            vtt_match = vtt_arrow_re.match(line)
+            if vtt_match:
+                pending_ts = self._parse_timestamp_token(line.split("-->")[0].split(".")[0].split(",")[0])
+                max_ts = max(max_ts, pending_ts)
+                continue
+
+            s_match = standalone_ts_re.match(line)
+            if s_match:
+                pending_ts = self._parse_timestamp_token(s_match.group(1))
+                max_ts = max(max_ts, pending_ts)
+                continue
+
+            i_match = inline_ts_re.match(line)
+            if i_match:
+                ts_sec = self._parse_timestamp_token(i_match.group(1))
+                max_ts = max(max_ts, ts_sec)
+                body = i_match.group(2).strip()
+                if body and body != last_line:
+                    blocks.append(f"[{self.format_duration(ts_sec)}] {body}")
+                    last_line = body
+                pending_ts = None
+                continue
+
+            if pending_ts is not None:
+                if line != last_line:
+                    blocks.append(f"[{self.format_duration(pending_ts)}] {line}")
+                    last_line = line
+                pending_ts = None
+            elif line != last_line:
+                if blocks:
+                    blocks.append(line)
+                else:
+                    blocks.append(f"[00:00] {line}")
+                last_line = line
+
+        if max_ts > 0 and blocks:
+            normalized = " ".join(blocks)
+            return normalized, max_ts + 15
+
+        # Plain prose without timestamps: assign speaking-pace timestamps (~150 WPM)
+        flat_words = re.sub(r'\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]', '', " ".join(blocks) if blocks else text).split()
+        if not flat_words:
+            return "", 0
+        chunk_words = 40
+        paced_blocks: List[str] = []
+        est_dur = max(30, int(round(len(flat_words) / 2.5)))
+        for idx in range(0, len(flat_words), chunk_words):
+            sec = int(round((idx / max(1, len(flat_words))) * est_dur))
+            seg = " ".join(flat_words[idx:idx + chunk_words])
+            paced_blocks.append(f"[{self.format_duration(sec)}] {seg}")
+        return " ".join(paced_blocks), est_dur
+
+    def _fetch_supadata_transcript_sync(self, youtube_id: str) -> Optional[str]:
+        """Layer 3 (optional): Fetch YouTube transcript via Supadata REST API when SUPADATA_API_KEY is set."""
+        api_key = os.environ.get("SUPADATA_API_KEY", "").strip()
+        if not api_key or not youtube_id:
+            return None
+
+        def _parse_supadata_payload(payload: Dict[str, Any]) -> Optional[str]:
+            content = payload.get("content")
+            if isinstance(content, list):
+                blocks = []
+                for seg in content:
+                    txt = str(seg.get("text") or "").replace("\n", " ").strip()
+                    if not txt:
+                        continue
+                    offset_ms = float(seg.get("offset") or 0)
+                    ts_sec = max(0, int(offset_ms / 1000.0))
+                    blocks.append(f"[{self.format_duration(ts_sec)}] {html.unescape(txt)}")
+                joined = " ".join(blocks)
+                return joined if self.validate_transcript(joined) else None
+            if isinstance(content, str) and content.strip():
+                normalized, _ = self.normalize_pasted_transcript(content)
+                return normalized if self.validate_transcript(normalized) else None
+            return None
+
+        try:
+            target_url = urllib.parse.quote(f"https://www.youtube.com/watch?v={youtube_id}", safe="")
+            endpoint = f"https://api.supadata.ai/v1/transcript?url={target_url}&lang=en"
+            req = urllib.request.Request(
+                endpoint,
+                headers={"x-api-key": api_key, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                status_code = getattr(resp, "status", 200)
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            if status_code == 202 and data.get("jobId"):
+                job_id = urllib.parse.quote(str(data["jobId"]), safe="")
+                for _ in range(5):
+                    time.sleep(1.5)
+                    poll_req = urllib.request.Request(
+                        f"https://api.supadata.ai/v1/transcript/{job_id}",
+                        headers={"x-api-key": api_key, "Accept": "application/json"},
+                    )
+                    with urllib.request.urlopen(poll_req, timeout=12) as poll_resp:
+                        poll_data = json.loads(poll_resp.read().decode("utf-8", errors="ignore"))
+                    if poll_data.get("status") == "completed" or poll_data.get("content"):
+                        data = poll_data
+                        break
+                    if poll_data.get("status") == "failed":
+                        return None
+
+            return _parse_supadata_payload(data)
+        except Exception as e:
+            logger.debug(f"Supadata transcript API fallback note for {youtube_id}: {e}")
+        return None
+
     async def fetch_youtube_transcript(self, youtube_id: str) -> Optional[str]:
         """
         Retrieves real timestamped transcript [MM:SS] for a YouTube video.
         Uses verified working caption extraction layers:
         1. youtube-transcript-api (v1.x / v0.6.x, English-prioritized)
-        2. yt-dlp subtitle extractor (English-prioritized, rolling-cue deduplicated)
+        2. yt-dlp / mobile player API extractor (English-prioritized)
+        3. Optional Supadata REST API fallback (when SUPADATA_API_KEY is configured)
         Never fabricates synthetic fallback transcripts.
         """
         if not youtube_id:
@@ -921,6 +1065,20 @@ class LocalWhisperService:
             except Exception as e:
                 attempts_log.append({"layer": "yt-dlp Subtitles", "duration_s": round(time.perf_counter() - t0, 6), "success": False, "error": type(e).__name__})
                 logger.debug(f"yt-dlp subtitle attempt note: {e}")
+
+        # 3. Optional Third-Party Transcript API Fallback (Supadata)
+        if not transcript_text and os.environ.get("SUPADATA_API_KEY", "").strip():
+            t0 = time.perf_counter()
+            try:
+                res = await loop.run_in_executor(None, self._fetch_supadata_transcript_sync, youtube_id)
+                ok = bool(res and self.validate_transcript(res))
+                attempts_log.append({"layer": "supadata-transcript-api", "duration_s": round(time.perf_counter() - t0, 6), "success": ok})
+                if ok:
+                    transcript_text = res
+                    source = "supadata-transcript-api"
+            except Exception as e:
+                attempts_log.append({"layer": "supadata-transcript-api", "duration_s": round(time.perf_counter() - t0, 6), "success": False, "error": type(e).__name__})
+                logger.debug(f"supadata attempt note: {e}")
 
         total_elapsed = time.perf_counter() - t_total_start
         valid = bool(transcript_text and self.validate_transcript(transcript_text))

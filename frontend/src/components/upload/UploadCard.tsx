@@ -1,23 +1,27 @@
 import React, { useState } from 'react';
-import { Video, Upload, Link as LinkIcon, FileVideo, Sparkles, ArrowRight, AlertCircle } from 'lucide-react';
+import { Video, Upload, Link as LinkIcon, FileVideo, FileText, Sparkles, ArrowRight, AlertCircle } from 'lucide-react';
 import { Card } from '../common/Card';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
-import { cn } from '../../lib/utils';
+import { cn, extractYouTubeId } from '../../lib/utils';
 import { isBackendConfigured, isLiveProduction } from '../../lib/config';
 import { useAuth } from '../../context/AuthContext';
+import { TranscriptSubmission } from '../../types';
 
 export interface UploadCardProps {
-  onStartProcessing: (urlOrFile: string | File) => void;
+  onStartProcessing: (urlOrFile: string | File | TranscriptSubmission) => void;
   onOpenBackendModal?: () => void;
 }
 
 export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpenBackendModal }) => {
   const { isAdmin } = useAuth();
-  const [activeTab, setActiveTab] = useState<'youtube' | 'file'>('youtube');
+  const [activeTab, setActiveTab] = useState<'youtube' | 'file' | 'transcript'>('youtube');
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [transcriptText, setTranscriptText] = useState('');
+  const [transcriptTitle, setTranscriptTitle] = useState('');
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
 
   const isLive = isLiveProduction();
   const configured = isBackendConfigured();
@@ -100,6 +104,24 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
     }
   };
 
+  const handleTranscriptSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = transcriptText.trim();
+    const words = cleaned ? cleaned.split(/\s+/).length : 0;
+    if (cleaned.length < 80 || words < 15) {
+      setTranscriptError(`Please paste at least 15 words / 80 characters of transcript content (currently ${words} words).`);
+      return;
+    }
+    setTranscriptError(null);
+    const metaInput = transcriptTitle.trim();
+    const detectedYtId = extractYouTubeId(metaInput);
+    onStartProcessing({
+      transcript: cleaned,
+      title: detectedYtId ? undefined : (metaInput || undefined),
+      youtubeUrl: detectedYtId ? metaInput : undefined,
+    });
+  };
+
   return (
     <Card className="max-w-2xl mx-auto p-6 sm:p-10 flex flex-col gap-6 shadow-soft-lg border-gray-200/80 dark:border-border-dark">
       {/* Title Header */}
@@ -111,7 +133,7 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
           Summarize Any Video
         </h2>
         <p className="text-sm text-gray-500 dark:text-gray-400 max-w-md">
-          Save time by reading instead of watching. Paste any YouTube link or upload a video file to get instant executive summaries, key takeaways, timelines, and Q&A.
+          Save time by reading instead of watching. Paste any YouTube link, upload a video file, or paste a transcript directly to get instant summaries, takeaways, timelines, and Q&A.
         </p>
       </div>
 
@@ -134,30 +156,42 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
       )}
 
       {/* Tab Selectors */}
-      <div className="flex items-center justify-center gap-2 p-1.5 bg-gray-100 dark:bg-[#161923] rounded-2xl max-w-sm mx-auto border border-gray-200/60 dark:border-[#232736]">
+      <div className="flex items-center justify-center gap-1.5 p-1.5 bg-gray-100 dark:bg-[#161923] rounded-2xl w-full max-w-lg mx-auto border border-gray-200/60 dark:border-[#232736]">
         <button
           onClick={() => setActiveTab('youtube')}
           className={cn(
-            'flex-1 flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-xs font-bold transition-all',
+            'flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap',
             activeTab === 'youtube'
               ? 'bg-white dark:bg-card-dark text-primary-600 dark:text-primary-400 shadow-soft-sm'
               : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
           )}
         >
-          <Video className="w-4 h-4 text-red-500" />
+          <Video className="w-4 h-4 text-red-500 shrink-0" />
           <span>YouTube Link</span>
         </button>
         <button
           onClick={() => setActiveTab('file')}
           className={cn(
-            'flex-1 flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-xs font-bold transition-all',
+            'flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap',
             activeTab === 'file'
               ? 'bg-white dark:bg-card-dark text-primary-600 dark:text-primary-400 shadow-soft-sm'
               : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
           )}
         >
-          <Upload className="w-4 h-4 text-primary-500" />
+          <Upload className="w-4 h-4 text-primary-500 shrink-0" />
           <span>Upload File</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('transcript')}
+          className={cn(
+            'flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap',
+            activeTab === 'transcript'
+              ? 'bg-white dark:bg-card-dark text-primary-600 dark:text-primary-400 shadow-soft-sm'
+              : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
+          )}
+        >
+          <FileText className="w-4 h-4 text-emerald-500 shrink-0" />
+          <span>Paste Transcript</span>
         </button>
       </div>
 
@@ -260,9 +294,56 @@ export const UploadCard: React.FC<UploadCardProps> = ({ onStartProcessing, onOpe
         </div>
       )}
 
+      {/* Mode 3: Paste Transcript Backup Input */}
+      {activeTab === 'transcript' && (
+        <form onSubmit={handleTranscriptSubmit} className="flex flex-col gap-3 mt-2">
+          <Input
+            placeholder="Optional video title or YouTube link (auto-fills title & thumbnail)"
+            value={transcriptTitle}
+            onChange={(e) => setTranscriptTitle(e.target.value)}
+            leftIcon={<FileText className="w-4 h-4" />}
+            className="py-2.5 text-sm"
+          />
+
+          <textarea
+            rows={7}
+            value={transcriptText}
+            onChange={(e) => {
+              setTranscriptText(e.target.value);
+              if (transcriptError) setTranscriptError(null);
+            }}
+            placeholder="Paste transcript from YouTube ('Show transcript'), .vtt/.srt captions, or plain lecture text..."
+            className="w-full rounded-2xl border border-gray-200 dark:border-[#232736] bg-gray-50/70 dark:bg-[#161923] px-4 py-3 text-sm text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:border-primary-500 resize-y"
+          />
+
+          <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 px-1">
+            <span>Tip: On YouTube, open description → &ldquo;Show transcript&rdquo; → copy &amp; paste.</span>
+            <span className="font-medium shrink-0 ml-2">
+              {transcriptText.trim() ? transcriptText.trim().split(/\s+/).length : 0} words
+            </span>
+          </div>
+
+          {transcriptError && (
+            <p className="text-xs text-red-500 dark:text-red-400 font-medium px-1">
+              {transcriptError}
+            </p>
+          )}
+
+          <Button
+            type="submit"
+            size="lg"
+            disabled={!transcriptText.trim()}
+            rightIcon={<ArrowRight className="w-4 h-4" />}
+            className="w-full mt-1"
+          >
+            Summarize Transcript
+          </Button>
+        </form>
+      )}
+
       {/* Bottom Footer Hint */}
       <p className="text-center text-xs text-gray-400 dark:text-gray-500 font-medium">
-        We support YouTube links and MP4 files. All transcriptions are automatically indexed.
+        Supports YouTube links, MP4/audio files, and pasted transcripts (.vtt, .srt, or plain text).
       </p>
     </Card>
   );

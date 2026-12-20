@@ -12,6 +12,12 @@ export interface UserProfile {
   avg_session_duration_minutes: number;
 }
 
+export interface TranscriptSubmission {
+  transcript: string;
+  title?: string;
+  youtubeUrl?: string;
+}
+
 export type SummaryType = 
   | 'executive' 
   | 'tldr' 

@@ -25,7 +25,7 @@ import { LoginPage } from './components/auth/LoginPage';
 import { AuthModal } from './components/auth/AuthModal';
 import { BackendConfigModal } from './components/common/BackendConfigModal';
 
-import { ProcessedVideo, ProcessingStep, NavTab, LanguageCode, SummaryContent } from './types';
+import { ProcessedVideo, ProcessingStep, NavTab, LanguageCode, SummaryContent, TranscriptSubmission } from './types';
 import {
   processVideoPipeline,
   resumeYoutubeJobPolling,
@@ -274,7 +274,7 @@ const MainAppContent: React.FC = () => {
     setActiveTab('new_video');
   };
 
-  const handleStartProcessing = async (urlOrFile: string | File) => {
+  const handleStartProcessing = async (urlOrFile: string | File | TranscriptSubmission) => {
     setIsProcessing(true);
     setProcessingPercentage(0);
     setProcessingSteps(JSON.parse(JSON.stringify(INITIAL_PROCESSING_STEPS)));

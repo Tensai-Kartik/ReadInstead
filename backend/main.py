@@ -95,6 +95,13 @@ class ProcessUrlRequest(BaseModel):
     groq_api_key: Optional[str] = Field(None, description="Optional custom Groq API key override")
     force_refresh: Optional[bool] = Field(False, description="Force re-processing of video ignoring cache")
 
+class ProcessTranscriptRequest(BaseModel):
+    transcript: str = Field(..., description="Raw transcript, YouTube copy-paste transcript, or VTT/SRT captions")
+    title: Optional[str] = Field(None, description="Optional custom title")
+    youtube_url: Optional[str] = Field(None, description="Optional YouTube URL for title/thumbnail enrichment")
+    user_id: Optional[str] = Field(None, description="User ID associated with history")
+    groq_api_key: Optional[str] = Field(None, description="Optional custom Groq API key override")
+
 def is_incomplete_payload(payload: Dict[str, Any]) -> bool:
     if not payload or not isinstance(payload, dict):
         return True
@@ -1015,6 +1022,278 @@ async def process_mp4_file(
                 os.remove(tmp_path)
             except OSError:
                 pass
+        clear_tracker()
+
+
+async def _prepare_pasted_transcript_inputs(req: ProcessTranscriptRequest) -> Dict[str, Any]:
+    normalized_transcript, duration_sec = whisper_service.normalize_pasted_transcript(req.transcript)
+    if not normalized_transcript or not whisper_service.validate_transcript(normalized_transcript):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Pasted transcript is too short. Please provide at least 15 words of real transcript content.",
+        )
+
+    duration_sec = max(15, int(duration_sec or 30))
+    duration_str = whisper_service.format_duration(duration_sec)
+    transcript_hash = f"tr_{hashlib.sha256(normalized_transcript.encode('utf-8')).hexdigest()}"
+
+    title = (req.title or "").strip()
+    channel = "Pasted Transcript"
+    thumbnail_url = "https://images.unsplash.com/photo-1456513080510-7bf3a84b82f8?q=80&w=800&auto=format&fit=crop"
+    clean_yt_url = (req.youtube_url or "").strip()
+    yt_id = SmartCacheService.extract_youtube_id(clean_yt_url) if clean_yt_url else None
+
+    if yt_id:
+        thumbnail_url = f"https://img.youtube.com/vi/{yt_id}/maxresdefault.jpg"
+        if not title:
+            try:
+                meta = await whisper_service.fetch_youtube_metadata(yt_id)
+                if meta.get("title") and "YouTube Video (" not in str(meta["title"]):
+                    title = str(meta["title"])
+                if meta.get("channel"):
+                    channel = str(meta["channel"])
+            except Exception:
+                pass
+
+    if not title:
+        title = "Pasted Transcript Study Guide"
+
+    return {
+        "transcript": normalized_transcript,
+        "duration_sec": duration_sec,
+        "duration_str": duration_str,
+        "transcript_hash": transcript_hash,
+        "title": title,
+        "channel": channel,
+        "thumbnail_url": thumbnail_url,
+        "youtube_url": clean_yt_url or None,
+    }
+
+
+def _build_transcript_video_payload(
+    saved_video: Dict[str, Any],
+    llm_output: Dict[str, Any],
+    perf_metrics: Dict[str, Any],
+) -> Dict[str, Any]:
+    all_questions = (
+        llm_output.get("mcqs", [])
+        + llm_output.get("short_answer_questions", [])
+        + llm_output.get("long_answer_questions", [])
+        + llm_output.get("fill_in_the_blanks", [])
+        + llm_output.get("true_false_questions", [])
+    )
+    return {
+        "video": saved_video,
+        "summary": {
+            "executive_summary": llm_output.get("executive_summary", ""),
+            "tldr": llm_output.get("tldr", ""),
+            "detailed_notes": llm_output.get("detailed_notes", []),
+            "key_takeaways": llm_output.get("key_takeaways", []),
+            "important_concepts": llm_output.get("important_concepts", []),
+            "chapter_timeline": llm_output.get("chapter_timeline", []),
+        },
+        "questions": all_questions,
+        "flashcards": llm_output.get("flashcards", []),
+        "performance": perf_metrics,
+    }
+
+
+@app.post("/api/process-transcript-stream")
+async def process_transcript_stream_endpoint(
+    req: ProcessTranscriptRequest,
+    authorization: Optional[str] = Header(None),
+):
+    effective_user_id = await resolve_request_user_id(authorization, req.user_id)
+    prep = await _prepare_pasted_transcript_inputs(req)
+
+    async def transcript_event_generator():
+        tracker = start_tracker("process_transcript_stream", prep["title"][:64])
+        try:
+            transcript = prep["transcript"]
+            duration_sec = prep["duration_sec"]
+            duration_str = prep["duration_str"]
+            transcript_hash = prep["transcript_hash"]
+            tracker.video_ref = f"sha256:{transcript_hash[:12]}"
+            tracker.video_duration_seconds = duration_sec
+            tracker.transcript_source = "user_pasted_transcript"
+            tracker.transcript_word_count = len(transcript.split())
+            tracker.transcript_char_count = len(transcript)
+
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 1, 'status': 'in_progress', 'progress': 10, 'message': 'Checking pasted transcript cache...'})}\n\n"
+            existing_video = await db_service.get_video_by_file_hash(transcript_hash)
+            if existing_video and existing_video.get("processing_status") == "completed":
+                payload = await db_service.fetch_complete_video_payload(existing_video["id"], user_id=effective_user_id)
+                if payload and not is_incomplete_payload(payload):
+                    tracker.cache_hit = True
+                    if effective_user_id:
+                        await db_service.create_history_record(effective_user_id, existing_video["id"])
+                    for s_id in range(1, 9):
+                        yield f"data: {json.dumps({'type': 'progress', 'step_id': s_id, 'status': 'completed', 'progress': int((s_id / 8) * 100), 'message': 'Loaded from cache'})}\n\n"
+                    perf_metrics = tracker.finalize("completed")
+                    tracker.log_summary()
+                    payload["performance"] = perf_metrics
+                    yield f"data: {json.dumps({'type': 'complete', 'progress': 100, 'payload': payload, 'data': payload, 'performance': perf_metrics})}\n\n"
+                    return
+                await db_service.delete_video_by_file_hash(transcript_hash)
+
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 1, 'status': 'completed', 'progress': 18, 'message': 'Transcript accepted'})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 2, 'status': 'completed', 'progress': 30, 'message': 'Skipped media download (pasted transcript)'})}\n\n"
+            word_count = len(transcript.split())
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 3, 'status': 'completed', 'progress': 45, 'message': f'Normalized {word_count} words'})}\n\n"
+
+            from services.groq_service import TokenManager
+            chunks_preview = TokenManager.create_token_aware_chunks(transcript, duration_sec)
+            total_sections = max(1, len(chunks_preview))
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 4, 'status': 'completed', 'progress': 58, 'message': f'Prepared {total_sections} section(s)'})}\n\n"
+
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': 60, 'message': f'Processing {total_sections} section(s) with Groq AI...'})}\n\n"
+            pool = GroqKeyPoolManager([req.groq_api_key]) if req.groq_api_key else groq_key_manager
+            service = GroqOpenAIService(pool_manager=pool)
+            progress_queue: asyncio.Queue = asyncio.Queue()
+
+            async def progress_hook(stage: str, curr: int, total: int, msg: str):
+                await progress_queue.put((stage, curr, total, msg))
+
+            gen_task = asyncio.create_task(
+                service.generate_all_learning_materials(
+                    transcript,
+                    prep["title"],
+                    video_duration_seconds=duration_sec,
+                    on_progress=progress_hook,
+                )
+            )
+
+            idle_ticks = 0
+            while not gen_task.done():
+                try:
+                    stage, curr, total, msg = await asyncio.wait_for(progress_queue.get(), timeout=0.25)
+                    idle_ticks = 0
+                    if stage == "processing_chunks":
+                        pct = int(60 + (curr / max(1, total)) * 18)
+                        yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': pct, 'message': msg})}\n\n"
+                    elif stage in ("section_synthesis", "final_synthesis"):
+                        yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'in_progress', 'progress': 79, 'message': msg})}\n\n"
+                    elif stage == "qna_generation":
+                        yield f"data: {json.dumps({'type': 'progress', 'step_id': 6, 'status': 'in_progress', 'progress': 84, 'message': msg})}\n\n"
+                except asyncio.TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 32:
+                        idle_ticks = 0
+                        yield ": keepalive\n\n"
+
+            llm_output = await gen_task
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 5, 'status': 'completed', 'progress': 80, 'message': 'Executive summary generated'})}\n\n"
+
+            all_questions = (
+                llm_output.get("mcqs", [])
+                + llm_output.get("short_answer_questions", [])
+                + llm_output.get("long_answer_questions", [])
+                + llm_output.get("fill_in_the_blanks", [])
+                + llm_output.get("true_false_questions", [])
+            )
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 6, 'status': 'completed', 'progress': 90, 'message': f'Generated {len(all_questions)} questions'})}\n\n"
+            flashcards = llm_output.get("flashcards", [])
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 7, 'status': 'completed', 'progress': 95, 'message': f'Created {len(flashcards)} flashcards'})}\n\n"
+
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 8, 'status': 'in_progress', 'progress': 96, 'message': 'Persisting to database & indexing RAG chunks...'})}\n\n"
+            video_data = {
+                "file_hash": transcript_hash,
+                "title": prep["title"],
+                "youtube_url": prep["youtube_url"],
+                "duration": duration_str,
+                "duration_seconds": duration_sec,
+                "channel": prep["channel"],
+                "thumbnail_url": prep["thumbnail_url"],
+                "processing_status": "completed",
+                "pipeline_version": PIPELINE_VERSION,
+            }
+            saved_video = await db_service.save_complete_video_payload(video_data, transcript, llm_output, effective_user_id)
+            chunks = RAGService.chunk_transcript(transcript, duration_sec)
+            video_id = saved_video.get("id", "temp_vid")
+            await db_service.save_transcript_chunks(video_id, chunks)
+
+            yield f"data: {json.dumps({'type': 'progress', 'step_id': 8, 'status': 'completed', 'progress': 100, 'message': 'Knowledge base indexed'})}\n\n"
+            perf_metrics = tracker.finalize("completed")
+            tracker.log_summary()
+            final_payload = _build_transcript_video_payload(saved_video, llm_output, perf_metrics)
+            yield f"data: {json.dumps({'type': 'complete', 'progress': 100, 'payload': final_payload, 'data': final_payload, 'performance': perf_metrics})}\n\n"
+        except Exception as e:
+            tracker.finalize("failed", type(e).__name__)
+            tracker.log_summary()
+            logger.error(f"[TRANSCRIPT STREAM ERROR] {e}")
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+        finally:
+            clear_tracker()
+
+    return StreamingResponse(transcript_event_generator(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.post("/api/process-transcript", status_code=status.HTTP_200_OK)
+async def process_transcript_endpoint(
+    req: ProcessTranscriptRequest,
+    authorization: Optional[str] = Header(None),
+):
+    effective_user_id = await resolve_request_user_id(authorization, req.user_id)
+    prep = await _prepare_pasted_transcript_inputs(req)
+    tracker = start_tracker("process_transcript", prep["title"][:64])
+    try:
+        transcript = prep["transcript"]
+        duration_sec = prep["duration_sec"]
+        transcript_hash = prep["transcript_hash"]
+        tracker.video_ref = f"sha256:{transcript_hash[:12]}"
+        tracker.video_duration_seconds = duration_sec
+        tracker.transcript_source = "user_pasted_transcript"
+
+        existing_video = await db_service.get_video_by_file_hash(transcript_hash)
+        if existing_video and existing_video.get("processing_status") == "completed":
+            payload = await db_service.fetch_complete_video_payload(existing_video["id"], user_id=effective_user_id)
+            if payload and not is_incomplete_payload(payload):
+                tracker.cache_hit = True
+                if effective_user_id:
+                    await db_service.create_history_record(effective_user_id, existing_video["id"])
+                perf_metrics = tracker.finalize("completed")
+                tracker.log_summary()
+                payload["performance"] = perf_metrics
+                return payload
+            await db_service.delete_video_by_file_hash(transcript_hash)
+
+        pool = GroqKeyPoolManager([req.groq_api_key]) if req.groq_api_key else groq_key_manager
+        service = GroqOpenAIService(pool_manager=pool)
+        llm_output = await service.generate_all_learning_materials(
+            transcript, prep["title"], video_duration_seconds=duration_sec
+        )
+
+        video_data = {
+            "file_hash": transcript_hash,
+            "title": prep["title"],
+            "youtube_url": prep["youtube_url"],
+            "duration": prep["duration_str"],
+            "duration_seconds": duration_sec,
+            "channel": prep["channel"],
+            "thumbnail_url": prep["thumbnail_url"],
+            "processing_status": "completed",
+            "pipeline_version": PIPELINE_VERSION,
+        }
+        saved_video = await db_service.save_complete_video_payload(video_data, transcript, llm_output, effective_user_id)
+        chunks = RAGService.chunk_transcript(transcript, duration_sec)
+        await db_service.save_transcript_chunks(saved_video.get("id", "temp_vid"), chunks)
+
+        perf_metrics = tracker.finalize("completed")
+        tracker.log_summary()
+        return _build_transcript_video_payload(saved_video, llm_output, perf_metrics)
+    except HTTPException as he:
+        tracker.finalize("failed", f"HTTP_{he.status_code}")
+        tracker.log_summary()
+        raise
+    except Exception as e:
+        tracker.finalize("failed", type(e).__name__)
+        tracker.log_summary()
+        logger.error(f"Error processing pasted transcript: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"An error occurred while processing the pasted transcript: {str(e)}",
+        )
+    finally:
         clear_tracker()
 
 @app.post("/api/quiz-attempt", status_code=status.HTTP_200_OK)
