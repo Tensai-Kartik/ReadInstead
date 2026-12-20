@@ -1,0 +1,9 @@
+test_date_utc,identifier,execution_mode,stage,model,key_slot,latency_s,input_tokens,output_tokens,total_tokens,usage_source,retries,rate_limit_errors,success,error_type
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,chunk_0,openai/gpt-oss-20b,key_1/2,2.343963,0,0,0,unavailable,1,0,False,BadRequestError
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,chunk_0,llama-3.3-70b-versatile,key_2/2,0.355156,0,0,0,unavailable,1,0,False,NotFoundError
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,chunk_0,openai/gpt-oss-120b,key_1/2,3.208534,2768,1000,3768,api_response,0,0,True,
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,final_summary,openai/gpt-oss-20b,key_2/2,2.180117,968,1520,2488,api_response,0,0,True,
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,qna_flashcards,openai/gpt-oss-20b,key_1/2,3.63036,0,0,0,unavailable,1,0,False,BadRequestError
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,qna_flashcards,llama-3.3-70b-versatile,key_2/2,0.080828,0,0,0,unavailable,1,0,False,NotFoundError
+2026-12-20T11:54:20.597673+00:00,Kas0tIxDvrg,live_fresh_sse,qna_flashcards,openai/gpt-oss-120b,key_1/2,4.134376,1462,2777,4239,api_response,0,0,True,
+2026-12-20T11:55:23.190284+00:00,Kas0tIxDvrg,live_rag_chat,rag_chat,openai/gpt-oss-20b,pool_auto,2.622,unavailable_not_exposed_by_chat_endpoint,unavailable_not_exposed_by_chat_endpoint,unavailable_not_exposed_by_chat_endpoint,unavailable,0,0,True,

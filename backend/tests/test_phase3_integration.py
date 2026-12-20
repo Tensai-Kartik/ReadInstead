@@ -63,9 +63,13 @@ def test_cors_never_pairs_wildcard_with_credentials():
 @pytest.mark.asyncio
 async def test_health_and_readiness_endpoints_truthful():
     orig_client = app_main.db_service._client
+    orig_url = app_main.db_service.url
+    orig_key = app_main.db_service.key
     orig_keys = list(app_main.groq_key_manager.keys)
     try:
         app_main.db_service._client = None
+        app_main.db_service.url = ""
+        app_main.db_service.key = ""
         app_main.groq_key_manager.keys = []
         async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://test") as ac:
             r_health = await ac.get("/health")
@@ -89,6 +93,8 @@ async def test_health_and_readiness_endpoints_truthful():
             assert r_ready2.status_code == 200
     finally:
         app_main.db_service._client = orig_client
+        app_main.db_service.url = orig_url
+        app_main.db_service.key = orig_key
         app_main.groq_key_manager.keys = orig_keys
 
 

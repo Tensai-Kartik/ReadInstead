@@ -313,20 +313,20 @@ class GroqKeyPoolManager:
     """
     def __init__(self, custom_keys: List[str] = None):
         raw_keys = []
-        env_keys_str = os.environ.get("GROQ_API_KEYS", "")
-        if env_keys_str:
-            raw_keys.extend([k.strip().strip("'\"") for k in env_keys_str.split(",") if k.strip()])
-        
-        single_key = os.environ.get("GROQ_API_KEY", "").strip().strip("'\"")
-        if single_key and single_key not in raw_keys:
-            raw_keys.append(single_key)
-
         if custom_keys:
             for k in custom_keys:
                 if k and isinstance(k, str):
                     cleaned = k.strip().strip("'\"")
                     if cleaned and cleaned not in raw_keys:
                         raw_keys.append(cleaned)
+        else:
+            env_keys_str = os.environ.get("GROQ_API_KEYS", "")
+            if env_keys_str:
+                raw_keys.extend([k.strip().strip("'\"") for k in env_keys_str.split(",") if k.strip()])
+
+            single_key = os.environ.get("GROQ_API_KEY", "").strip().strip("'\"")
+            if single_key and single_key not in raw_keys:
+                raw_keys.append(single_key)
 
         self.keys = raw_keys
         self._current_index = 0
@@ -364,6 +364,7 @@ class RateLimitedGroqClient:
         "openai/gpt-oss-20b",
         "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
         "llama-3.1-8b-instant",
     ]
 
@@ -750,7 +751,7 @@ SECTION TRANSCRIPT [{start_t} - {end_t}]:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.1,
-            max_completion_tokens=1000,
+            max_completion_tokens=2000,
             stage=f"chunk_{seq}"
         )
         # Preserve authoritative chunk timestamps regardless of LLM output drift
@@ -799,7 +800,7 @@ SEGMENT SUMMARIES:
         return await self.client.execute_structured_request(
             messages=messages,
             temperature=0.15,
-            max_completion_tokens=1000,
+            max_completion_tokens=2000,
             stage=f"section_{section_number}"
         )
 
