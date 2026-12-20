@@ -49,7 +49,7 @@ export async function checkBackendConnection(targetUrl?: string): Promise<Backen
       res = await tryHealthFetch(`${url}/health`, 12000);
     } catch (directErr) {
       if (isLiveProduction() && url) {
-        res = await tryHealthFetch('/health', 12000);
+        res = await tryHealthFetch('/api/backend?path=%2Fhealth', 12000);
       } else {
         throw directErr;
       }
@@ -126,7 +126,7 @@ export async function wakeUpRenderBackend(
           });
         } catch (directErr) {
           if (isLiveProduction() && url) {
-            res = await fetch('/health', { method: 'GET', signal: controller.signal });
+            res = await fetch('/api/backend?path=%2Fhealth', { method: 'GET', signal: controller.signal });
           } else {
             throw directErr;
           }

@@ -6,8 +6,8 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
 /**
  * Performs fetch against the configured backend URL and, on live deployments,
- * automatically falls back to Vercel's same-origin proxy path if direct cross-origin
- * HTTP/2 connections to Render are reset by the browser or network.
+ * automatically falls back to Vercel's serverless proxy (/api/backend?path=...)
+ * if direct cross-origin HTTP/2 connections to Render are reset by Chrome/network.
  */
 async function fetchWithProxyFallback(path: string, init?: RequestInit): Promise<Response> {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
@@ -16,7 +16,7 @@ async function fetchWithProxyFallback(path: string, init?: RequestInit): Promise
     return await fetch(directUrl, init);
   } catch (err) {
     if (isLiveProduction() && directUrl !== cleanPath) {
-      return await fetch(cleanPath, init);
+      return await fetch(`/api/backend?path=${encodeURIComponent(cleanPath)}`, init);
     }
     throw err;
   }
@@ -194,18 +194,19 @@ export async function processVideoPipeline(
   let response: Response | undefined;
   const authHeaders = await getAuthHeaders();
 
-  const sendStreamRequest = async (): Promise<Response> => {
+  const sendDirectStreamRequest = async (): Promise<Response> => {
+    const streamUrl = getApiUrl(streamPath);
     if (isFile) {
       const formData = new FormData();
       formData.append('file', urlOrFile);
       if (userId) formData.append('user_id', userId);
-      return await fetchWithProxyFallback(streamPath, {
+      return await fetch(streamUrl, {
         method: 'POST',
         headers: { ...authHeaders },
         body: formData,
       });
     }
-    return await fetchWithProxyFallback(streamPath, {
+    return await fetch(streamUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
@@ -216,13 +217,13 @@ export async function processVideoPipeline(
   };
 
   try {
-    response = await sendStreamRequest();
+    response = await sendDirectStreamRequest();
   } catch (netErr: any) {
     const activeBackendUrl = getBackendUrl();
     const configured = isBackendConfigured();
 
     // If Render Free Tier is asleep/waking (ERR_CONNECTION_CLOSED / Failed to fetch),
-    // wait for /health to come online (up to 60s) and retry automatically.
+    // wait for /health to come online (up to 60s) via direct or /api/backend proxy and retry.
     if (configured && activeBackendUrl) {
       steps[0].description = 'Waking up Render backend server (may take 30–50s on free tier)...';
       if (onProgress) onProgress([...steps], 5);
@@ -234,15 +235,16 @@ export async function processVideoPipeline(
 
       if (wakeRes.success) {
         try {
-          response = await sendStreamRequest();
+          response = await sendDirectStreamRequest();
         } catch {}
       }
     }
 
-    // Fallback for YouTube URLs if streaming socket still failed after wake-up
+    // Fallback for YouTube URLs if direct Chrome->Render HTTP/2 fails:
+    // use Vercel /api/backend serverless proxy -> /api/process-url-async + /api/video-status polling
     if (!response && !isFile && isUrl && youtubeId && configured) {
       try {
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 1000));
         const asyncRes = await fetchWithProxyFallback('/api/process-url-async', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -259,6 +261,26 @@ export async function processVideoPipeline(
           if (polled) {
             return normalizeProcessedPayload(polled, videoId, videoTitle, urlOrTitle, userId);
           }
+        }
+      } catch {}
+    }
+
+    // Fallback for small uploaded files (<= 4MB) over Vercel serverless proxy
+    if (!response && isFile && urlOrFile.size <= 4 * 1024 * 1024 && isLiveProduction()) {
+      try {
+        const formData = new FormData();
+        formData.append('file', urlOrFile);
+        if (userId) formData.append('user_id', userId);
+        const proxyFileRes = await fetch('/api/backend?path=%2Fapi%2Fprocess-file', {
+          method: 'POST',
+          headers: { ...authHeaders },
+          body: formData,
+        });
+        if (proxyFileRes.ok) {
+          const jsonPayload = await proxyFileRes.json();
+          steps.forEach((s) => (s.status = 'completed'));
+          if (onProgress) onProgress([...steps], 100);
+          return normalizeProcessedPayload(jsonPayload, videoId, videoTitle, '', userId);
         }
       } catch {}
     }

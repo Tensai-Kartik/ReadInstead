@@ -100,7 +100,7 @@ const MainAppContent: React.FC = () => {
         const endpoint = getApiUrl('/health');
         fetch(endpoint, { method: 'GET' }).catch(() => {
           if (endpoint !== '/health' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
-            fetch('/health', { method: 'GET' }).catch(() => {});
+            fetch('/api/backend?path=%2Fhealth', { method: 'GET' }).catch(() => {});
           }
         });
       } catch {}
