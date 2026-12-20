@@ -2,7 +2,7 @@ import { ProcessedVideo, ProcessingStep, RAGChatMessage, RAGSource } from '../ty
 import { extractYouTubeId } from '../lib/utils';
 import { getApiUrl, getBackendUrl, isBackendConfigured, isLiveProduction } from '../lib/config';
 import { wakeUpRenderBackend } from './backendHealth';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { isSupabaseConfigured, healOversizedJwtIfNeeded } from '../lib/supabase';
 
 /**
  * Performs fetch against the configured backend URL and, on live deployments,
@@ -25,9 +25,9 @@ async function fetchWithProxyFallback(path: string, init?: RequestInit): Promise
 async function getAuthHeaders(): Promise<Record<string, string>> {
   if (!isSupabaseConfigured()) return {};
   try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      return { Authorization: `Bearer ${session.access_token}` };
+    const token = await healOversizedJwtIfNeeded();
+    if (token) {
+      return { Authorization: `Bearer ${token}` };
     }
   } catch {}
   return {};

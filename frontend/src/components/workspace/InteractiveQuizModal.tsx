@@ -18,7 +18,7 @@ import { Question, QuestionDifficulty } from '../../types';
 import { Button } from '../common/Button';
 import { Badge } from '../common/Badge';
 import { getApiUrl } from '../../lib/config';
-import { supabase, isSupabaseConfigured } from '../../lib/supabase';
+import { isSupabaseConfigured, healOversizedJwtIfNeeded } from '../../lib/supabase';
 
 export interface InteractiveQuizModalProps {
   isOpen: boolean;
@@ -137,9 +137,9 @@ export const InteractiveQuizModal: React.FC<InteractiveQuizModalProps> = ({
           try {
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (isSupabaseConfigured()) {
-              const { data: { session } } = await supabase.auth.getSession();
-              if (session?.access_token) {
-                headers['Authorization'] = `Bearer ${session.access_token}`;
+              const token = await healOversizedJwtIfNeeded();
+              if (token) {
+                headers['Authorization'] = `Bearer ${token}`;
               }
             }
             await fetch(getApiUrl('/api/quiz-attempt'), {

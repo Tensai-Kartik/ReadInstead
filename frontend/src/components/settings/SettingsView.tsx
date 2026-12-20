@@ -25,7 +25,7 @@ import { Input } from '../common/Input';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
-import { supabase, isSupabaseConfigured } from '../../lib/supabase';
+import { supabase, isSupabaseConfigured, isOversizedAvatarUrl } from '../../lib/supabase';
 import {
   getBackendUrl,
   setBackendUrl,
@@ -204,7 +204,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenBackendModal }
         await supabase.from('profiles').upsert({
           id: user.id,
           full_name: fullName,
-          avatar_url: avatarUrl,
+          avatar_url: isOversizedAvatarUrl(avatarUrl) ? null : avatarUrl,
         });
       } catch (err) {
         console.error('Error saving profile to Supabase:', err);

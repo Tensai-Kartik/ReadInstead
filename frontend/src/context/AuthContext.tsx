@@ -1,5 +1,12 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import {
+  supabase,
+  isSupabaseConfigured,
+  getStoredAvatar,
+  setStoredAvatar,
+  isOversizedAvatarUrl,
+  healOversizedJwtIfNeeded,
+} from '../lib/supabase';
 import { UserProfile } from '../types';
 
 export const ADMIN_EMAILS = [
@@ -66,11 +73,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const { data: { session } } = await supabase.auth.getSession();
           if (session?.user) {
+            const metaAvatar = session.user.user_metadata?.avatar_url as string | undefined;
+            if (isOversizedAvatarUrl(metaAvatar)) {
+              setStoredAvatar(session.user.id, metaAvatar);
+            }
+            const storedAvatar = getStoredAvatar(session.user.id);
             const mergedUser: UserProfile = {
               id: session.user.id,
               email: session.user.email || '',
               full_name: localData.full_name || session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Learner',
-              avatar_url: localData.avatar_url || session.user.user_metadata?.avatar_url || '',
+              avatar_url: storedAvatar || localData.avatar_url || metaAvatar || '',
               study_hours: localData.study_hours ?? 0,
               daily_goal_minutes: localData.daily_goal_minutes ?? 60,
               daily_goal_progress_minutes: localData.daily_goal_progress_minutes ?? 0,
@@ -81,6 +93,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             try {
               localStorage.setItem('readinstead_user_profile', JSON.stringify(mergedUser));
             } catch {}
+            void healOversizedJwtIfNeeded(session);
           } else {
             setUser(null);
           }
@@ -114,11 +127,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (saved) localData = JSON.parse(saved);
           } catch {}
 
+          const metaAvatar = session.user.user_metadata?.avatar_url as string | undefined;
+          if (isOversizedAvatarUrl(metaAvatar)) {
+            setStoredAvatar(session.user.id, metaAvatar);
+          }
+          const storedAvatar = getStoredAvatar(session.user.id);
+
           const mergedUser: UserProfile = {
             id: session.user.id,
             email: session.user.email || '',
             full_name: localData.full_name || session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Learner',
-            avatar_url: localData.avatar_url || session.user.user_metadata?.avatar_url || '',
+            avatar_url: storedAvatar || localData.avatar_url || metaAvatar || '',
             study_hours: localData.study_hours ?? 0,
             daily_goal_minutes: localData.daily_goal_minutes ?? 60,
             daily_goal_progress_minutes: localData.daily_goal_progress_minutes ?? 0,
@@ -129,6 +148,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           try {
             localStorage.setItem('readinstead_user_profile', JSON.stringify(mergedUser));
           } catch {}
+          void healOversizedJwtIfNeeded(session);
         } else {
           setUser(null);
           localStorage.removeItem('readinstead_user_profile');
@@ -251,9 +271,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const updateUser = (data: Partial<UserProfile>) => {
+    let targetUserId = user?.id;
     setUser((prev) => {
       if (!prev) return prev;
+      targetUserId = prev.id;
       const updated = { ...prev, ...data };
+      if (data.avatar_url !== undefined) {
+        setStoredAvatar(prev.id, data.avatar_url);
+      }
       try {
         localStorage.setItem('readinstead_user_profile', JSON.stringify(updated));
       } catch {}
@@ -262,12 +287,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (isSupabaseConfigured()) {
       try {
-        supabase.auth.updateUser({
-          data: {
-            full_name: data.full_name,
-            avatar_url: data.avatar_url,
-          },
-        }).catch(() => {});
+        // Never embed base64 data URIs or >512-char URLs in Supabase user_metadata,
+        // because Supabase embeds all user_metadata directly inside the JWT.
+        const metaUpdate: Record<string, string | null> = {};
+        if (data.full_name !== undefined) {
+          metaUpdate.full_name = data.full_name;
+        }
+        if (data.avatar_url !== undefined) {
+          if (isOversizedAvatarUrl(data.avatar_url)) {
+            if (targetUserId) setStoredAvatar(targetUserId, data.avatar_url);
+            metaUpdate.avatar_url = null;
+          } else {
+            metaUpdate.avatar_url = data.avatar_url;
+          }
+        }
+        if (Object.keys(metaUpdate).length > 0) {
+          supabase.auth.updateUser({ data: metaUpdate }).catch(() => {});
+        }
       } catch {}
     }
   };
