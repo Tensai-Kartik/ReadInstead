@@ -392,12 +392,12 @@ class LocalWhisperService:
             'no_warnings': True,
             'skip_download': True,
             'ignore_no_formats_error': True,
-            'retries': 1,
-            'extractor_retries': 1,
-            'socket_timeout': 10,
+            'retries': 0,
+            'extractor_retries': 0,
+            'socket_timeout': 5,
             'extractor_args': {
                 'youtube': {
-                    'player_client': ['android', 'ios', 'tv_embedded', 'web'],
+                    'player_client': ['android', 'web'],
                 }
             },
         }
@@ -426,15 +426,6 @@ class LocalWhisperService:
             ),
             (
                 {
-                    "clientName": "IOS",
-                    "clientVersion": "20.10.38",
-                    "hl": "en",
-                    "gl": "US",
-                },
-                "com.google.ios.youtube/20.10.38 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
-            ),
-            (
-                {
                     "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
                     "clientVersion": "2.0",
                     "hl": "en",
@@ -455,7 +446,7 @@ class LocalWhisperService:
                     headers={"Content-Type": "application/json", "User-Agent": ua},
                     method="POST",
                 )
-                with self._urlopen_request(req, timeout=8) as resp:
+                with self._urlopen_request(req, timeout=5) as resp:
                     if getattr(resp, "status", 200) != 200:
                         continue
                     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -827,7 +818,7 @@ class LocalWhisperService:
                 ydl_opts = self._build_ytdlp_common_opts({
                     'writeautomaticsub': True,
                     'writesubtitles': True,
-                    'subtitleslangs': ['en', 'en-US', 'en-GB', 'en.*'],
+                    'subtitleslangs': ['en', 'en-US', 'en-GB'],
                     'subtitlesformat': 'vtt/srt/best',
                     'outtmpl': os.path.join(tmpdir, 'sub'),
                 })
