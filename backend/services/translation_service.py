@@ -62,8 +62,8 @@ class TranslationService:
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.2,
-                max_completion_tokens=2000,
-                candidate_models=["openai/gpt-oss-120b", "groq/compound-mini", "openai/gpt-oss-20b"],
+                max_completion_tokens=2500,
+                candidate_models=["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "openai/gpt-oss-120b"],
                 stage=f"translate_{target_lang}",
             )
             if isinstance(translated_json, dict) and translated_json.get("executive_summary"):

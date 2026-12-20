@@ -837,8 +837,8 @@ class RAGService:
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.2,
-                max_completion_tokens=1000,
-                candidate_models=["openai/gpt-oss-20b", "openai/gpt-oss-120b", "groq/compound-mini", "groq/compound"],
+                max_completion_tokens=1200,
+                candidate_models=None,
                 stage="rag_chat",
             )
             if content:

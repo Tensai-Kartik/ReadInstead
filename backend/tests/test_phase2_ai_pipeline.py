@@ -631,3 +631,41 @@ async def test_cache_invalidation_for_incomplete_or_legacy_payloads():
         "questions": [{}, {}],
         "flashcards": [{}, {}],
     }) is False
+
+
+@pytest.mark.asyncio
+async def test_default_models_exclude_compound_and_fallback_to_llama_on_truncated_json():
+    assert all("compound" not in m for m in RateLimitedGroqClient.DEFAULT_MODELS)
+    assert "llama-3.3-70b-versatile" in RateLimitedGroqClient.DEFAULT_MODELS
+    assert "llama-3.1-8b-instant" in RateLimitedGroqClient.DEFAULT_MODELS
+
+    seen_models = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            raw = '{"mcqs": [' if kwargs["model"] == "openai/gpt-oss-20b" else '{"mcqs": [{"question_text": "Q1"}], "flashcards": []}'
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=120, total_tokens=220),
+            )
+
+    class _FakeClient:
+        def __init__(self, _key):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+        async def close(self):
+            return None
+
+    pool = GroqKeyPoolManager(["gsk_test_1"])
+    client = RateLimitedGroqClient(pool, client_factory=lambda k: _FakeClient(k))
+    client.min_delay_seconds = 0.0
+    try:
+        res = await client.execute_structured_request(
+            messages=[{"role": "user", "content": "Generate Q&A"}],
+            max_completion_tokens=3000,
+            stage="qna_flashcards",
+        )
+        assert res["mcqs"][0]["question_text"] == "Q1"
+        assert seen_models == ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
+    finally:
+        await client.aclose()

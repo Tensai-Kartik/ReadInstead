@@ -360,6 +360,13 @@ class RateLimitedGroqClient:
       rotates immediately to non-cooled keys before falling back to other models.
     - Enforces request token budgets and capped retry/exponential backoff limits.
     """
+    DEFAULT_MODELS = [
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "llama-3.1-8b-instant",
+    ]
+
     def __init__(self, pool_manager: GroqKeyPoolManager, client_factory: Optional[Callable[[str], Any]] = None):
         self.pool_manager = pool_manager
         self.min_delay_seconds = float(os.environ.get("GROQ_REQUEST_PACE_SECONDS", "1.5"))
@@ -527,16 +534,11 @@ class RateLimitedGroqClient:
                 f"exceeds MAX_REQUEST_INPUT_TOKENS ({TokenManager.MAX_REQUEST_INPUT_TOKENS})."
             )
 
-        models = candidate_models or [
-            "openai/gpt-oss-20b",
-            "openai/gpt-oss-120b",
-            "groq/compound-mini",
-            "groq/compound"
-        ]
+        models = candidate_models or list(self.DEFAULT_MODELS)
 
         tracker = get_current_tracker()
         total_keys = len(self.pool_manager.keys)
-        max_attempts = max(self.max_retries, total_keys * len(models))
+        max_attempts = max(self.max_retries, total_keys * len(models) + 2)
         model_idx = 0
         attempt = 0
         last_exception = None
@@ -867,7 +869,7 @@ Return EXACTLY ONE JSON object with this schema:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.2,
-            max_completion_tokens=1500,
+            max_completion_tokens=2500,
             stage="final_summary"
         )
 
@@ -1041,7 +1043,7 @@ Return EXACTLY ONE JSON object with this structure:
         result = await self.client.execute_structured_request(
             messages=messages,
             temperature=0.2,
-            max_completion_tokens=1500,
+            max_completion_tokens=3000,
             stage="qna_flashcards"
         )
 
