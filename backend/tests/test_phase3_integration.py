@@ -633,6 +633,49 @@ async def test_supadata_transcript_api_fallback_with_mock():
 
 
 @pytest.mark.asyncio
+async def test_supadata_retries_without_lang_en_when_first_track_unavailable():
+    import urllib.error
+    from services.whisper_service import LocalWhisperService
+
+    ws = LocalWhisperService()
+    hindi_resp = json.dumps({
+        "lang": "hi",
+        "content": [
+            {"text": "Namaste dosto aaj hum machine learning", "offset": 0, "duration": 3000},
+            {"text": "ke core concepts aur neural networks ko detail me samjhenge.", "offset": 9000, "duration": 4000},
+        ],
+    }).encode("utf-8")
+
+    class _FakeResp:
+        status = 200
+        def read(self):
+            return hindi_resp
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    calls = []
+    def _side_effect(req, timeout=15):
+        calls.append(req.full_url)
+        if "&lang=en" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        return _FakeResp()
+
+    with patch.dict(os.environ, {"SUPADATA_API_KEY": "sd_test_key_123"}), \
+         patch.object(ws, "_fetch_youtube_transcript_api_sync", return_value=None), \
+         patch.object(ws, "_fetch_ytdlp_subtitles_sync", return_value=None), \
+         patch("urllib.request.urlopen", side_effect=_side_effect):
+        res = await ws.fetch_youtube_transcript("hindiVid001")
+
+    assert res is not None
+    assert len(calls) == 2
+    assert "&lang=en" in calls[0]
+    assert "&lang=en" not in calls[1]
+    assert "[00:09] ke core concepts aur neural networks ko detail me samjhenge." in res
+
+
+@pytest.mark.asyncio
 async def test_process_transcript_endpoint_normalizes_and_caches():
     fake_db = p2._FakeSupabaseClient()
     orig_client = app_main.db_service._client

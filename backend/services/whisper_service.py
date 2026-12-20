@@ -11,6 +11,7 @@ import asyncio
 import logging
 import urllib.request
 import urllib.parse
+import urllib.error
 import xml.etree.ElementTree as ET
 from typing import Dict, Any, Optional, List
 
@@ -970,6 +971,12 @@ class LocalWhisperService:
         if not api_key or not youtube_id:
             return None
 
+        headers = {
+            "x-api-key": api_key,
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+
         def _parse_supadata_payload(payload: Dict[str, Any]) -> Optional[str]:
             content = payload.get("content")
             if isinstance(content, list):
@@ -988,24 +995,19 @@ class LocalWhisperService:
                 return normalized if self.validate_transcript(normalized) else None
             return None
 
-        try:
-            target_url = urllib.parse.quote(f"https://www.youtube.com/watch?v={youtube_id}", safe="")
-            endpoint = f"https://api.supadata.ai/v1/transcript?url={target_url}&lang=en"
-            req = urllib.request.Request(
-                endpoint,
-                headers={"x-api-key": api_key, "Accept": "application/json"},
-            )
+        def _query_endpoint(endpoint: str) -> Optional[str]:
+            req = urllib.request.Request(endpoint, headers=headers)
             with urllib.request.urlopen(req, timeout=15) as resp:
                 status_code = getattr(resp, "status", 200)
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
             if status_code == 202 and data.get("jobId"):
                 job_id = urllib.parse.quote(str(data["jobId"]), safe="")
-                for _ in range(5):
-                    time.sleep(1.5)
+                for _ in range(20):
+                    time.sleep(2.0)
                     poll_req = urllib.request.Request(
                         f"https://api.supadata.ai/v1/transcript/{job_id}",
-                        headers={"x-api-key": api_key, "Accept": "application/json"},
+                        headers=headers,
                     )
                     with urllib.request.urlopen(poll_req, timeout=12) as poll_resp:
                         poll_data = json.loads(poll_resp.read().decode("utf-8", errors="ignore"))
@@ -1016,8 +1018,23 @@ class LocalWhisperService:
                         return None
 
             return _parse_supadata_payload(data)
-        except Exception as e:
-            logger.debug(f"Supadata transcript API fallback note for {youtube_id}: {e}")
+
+        target_url = urllib.parse.quote(f"https://www.youtube.com/watch?v={youtube_id}", safe="")
+        candidates = [
+            f"https://api.supadata.ai/v1/transcript?url={target_url}&lang=en",
+            f"https://api.supadata.ai/v1/transcript?url={target_url}",
+        ]
+        for idx, endpoint in enumerate(candidates):
+            try:
+                res = _query_endpoint(endpoint)
+                if res:
+                    return res
+            except urllib.error.HTTPError as he:
+                logger.warning(f"Supadata attempt {idx + 1} HTTP {he.code} for {youtube_id}")
+                if he.code in (401, 402, 403, 429):
+                    break
+            except Exception as e:
+                logger.warning(f"Supadata attempt {idx + 1} failed for {youtube_id}: {type(e).__name__}: {e}")
         return None
 
     async def fetch_youtube_transcript(self, youtube_id: str) -> Optional[str]:
