@@ -508,3 +508,88 @@ async def test_render_cloud_mode_uses_groq_whisper_without_loading_local_model()
     assert "[00:00] Distributed consensus uses Raft leader election." in transcript
     assert "[00:05] Quorum intersection ensures safety." in transcript
     assert ws.last_transcript_metrics["source"] == "groq-whisper-large-v3-turbo"
+
+
+def test_youtube_proxy_cookie_and_player_caption_helpers():
+    import base64
+    from services.whisper_service import LocalWhisperService
+
+    ws = LocalWhisperService()
+    sample_cookie = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tCONSENT\tYES+1\n"
+    b64_cookie = base64.b64encode(sample_cookie.encode("utf-8")).decode("ascii")
+
+    with patch.dict(
+        os.environ,
+        {
+            "WEBSHARE_PROXY_USERNAME": "wsuser",
+            "WEBSHARE_PROXY_PASSWORD": "wspass",
+            "YOUTUBE_COOKIES_B64": b64_cookie,
+        },
+        clear=False,
+    ):
+        proxy_url = ws._get_youtube_proxy_url()
+        assert proxy_url == "http://wsuser-rotate:wspass@p.webshare.io:80"
+        yta_cfg = ws._get_yta_proxy_config()
+        assert yta_cfg is not None
+        cookie_path = ws._get_youtube_cookiefile()
+        assert cookie_path and os.path.exists(cookie_path)
+        opts = ws._build_ytdlp_common_opts()
+        assert opts.get("proxy") == proxy_url
+        assert opts.get("cookiefile") == cookie_path
+        assert "android" in opts["extractor_args"]["youtube"]["player_client"]
+
+    fake_json3 = json.dumps({
+        "events": [
+            {"tStartMs": 0, "segs": [{"utf8": "Welcome to neural networks where "}]},
+            {"tStartMs": 5000, "segs": [{"utf8": "backpropagation updates every weight layer efficiently across gradient descent training steps and hidden activations."}]},
+        ]
+    }).encode("utf-8")
+
+    class _FakeResp:
+        status = 200
+        def __init__(self, body: bytes):
+            self._body = body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    fake_player = {
+        "captions": {
+            "playerCaptionsTracklistRenderer": {
+                "captionTracks": [
+                    {"languageCode": "es", "kind": "asr", "baseUrl": "https://example.com/es"},
+                    {"languageCode": "en", "baseUrl": "https://example.com/en"},
+                ]
+            }
+        }
+    }
+    with patch.object(ws, "_urlopen_request", return_value=_FakeResp(fake_json3)):
+        extracted = ws._extract_captions_from_player_data(fake_player)
+
+    assert extracted is not None
+    assert "[00:00] Welcome to neural networks where" in extracted
+    assert "[00:05] backpropagation updates every weight layer efficiently across gradient descent training steps and hidden activations." in extracted
+
+
+@pytest.mark.asyncio
+async def test_failed_async_youtube_job_reports_failed_status():
+    from fastapi import HTTPException
+    from services.job_manager import VideoJobManager
+
+    jm = VideoJobManager()
+
+    async def _failing():
+        raise HTTPException(status_code=422, detail="Unable to retrieve captions or metadata from YouTube")
+
+    job, joined = await jm.get_or_start_job("yt:failvid1234", _failing)
+    assert joined is False
+    with pytest.raises(HTTPException):
+        await job.task
+
+    snap = await jm.get_recent_terminal("yt:failvid1234")
+    assert snap is not None
+    assert snap["status"] == "failed"
+    assert "Unable to retrieve captions" in snap["error"]

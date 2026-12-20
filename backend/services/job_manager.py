@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
@@ -29,6 +30,7 @@ class VideoJobManager:
         self._lock = asyncio.Lock()
         self._jobs: Dict[str, InFlightJob] = {}
         self._jobs_by_video_id: Dict[str, InFlightJob] = {}
+        self._recent_terminal: Dict[str, Dict[str, Any]] = {}
 
     async def get_job(self, job_key: str) -> Optional[InFlightJob]:
         async with self._lock:
@@ -50,6 +52,17 @@ class VideoJobManager:
         job = self._jobs.pop(job_key, None)
         if job and job.video_id and self._jobs_by_video_id.get(job.video_id) is job:
             self._jobs_by_video_id.pop(job.video_id, None)
+
+    async def get_recent_terminal(self, lookup_key: str, max_age_s: float = 300.0) -> Optional[Dict[str, Any]]:
+        async with self._lock:
+            now = time.monotonic()
+            expired = [k for k, v in self._recent_terminal.items() if now - v.get("_ts", 0) > max_age_s]
+            for k in expired:
+                self._recent_terminal.pop(k, None)
+            entry = self._recent_terminal.get(lookup_key)
+            if not entry:
+                return None
+            return {k: v for k, v in entry.items() if k != "_ts"}
 
     async def bind_video_id(self, job_key: str, video_id: str) -> None:
         if not video_id:
@@ -109,7 +122,24 @@ class VideoJobManager:
                     await self.update_progress(job_key, status="completed", stage="completed", message="Completed")
                     return res
                 except Exception as e:
-                    await self.update_progress(job_key, status="failed", stage="failed", error=str(e), message=str(e))
+                    err_text = str(getattr(e, "detail", None) or e)
+                    await self.update_progress(job_key, status="failed", stage="failed", error=err_text, message=err_text)
+                    async with self._lock:
+                        cur = self._jobs.get(job_key)
+                        snapshot = {
+                            "video_id": (cur.video_id if cur else None),
+                            "status": "failed",
+                            "stage": "failed",
+                            "error": err_text,
+                            "message": err_text,
+                            "_ts": time.monotonic(),
+                        }
+                        self._recent_terminal[job_key] = snapshot
+                        if snapshot["video_id"]:
+                            self._recent_terminal[snapshot["video_id"]] = snapshot
+                        if len(self._recent_terminal) > 100:
+                            oldest = min(self._recent_terminal, key=lambda k: self._recent_terminal[k].get("_ts", 0))
+                            self._recent_terminal.pop(oldest, None)
                     raise
                 finally:
                     async with self._lock:

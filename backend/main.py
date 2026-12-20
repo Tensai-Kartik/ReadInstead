@@ -1230,6 +1230,16 @@ async def check_video_status(
             "completed_chunks": done_chunks,
             "total_chunks": len(v_chunks),
         }
+
+    recent = await job_manager.get_recent_terminal(f"yt:{video_id}") or await job_manager.get_recent_terminal(video_id)
+    if recent:
+        return {
+            "video_id": recent.get("video_id") or video_id,
+            "status": recent.get("status", "failed"),
+            "stage": recent.get("stage", "failed"),
+            "error": recent.get("error"),
+            "message": recent.get("message"),
+        }
     return {"video_id": video_id, "status": "processing"}
 
 @app.get("/api/videos", status_code=status.HTTP_200_OK)

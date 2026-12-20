@@ -1,7 +1,9 @@
 import os
 import re
 import json
+import html
 import time
+import base64
 import shutil
 import subprocess
 import tempfile
@@ -9,6 +11,7 @@ import asyncio
 import logging
 import urllib.request
 import urllib.parse
+import xml.etree.ElementTree as ET
 from typing import Dict, Any, Optional, List
 
 from services.perf_logger import get_current_tracker
@@ -330,6 +333,215 @@ class LocalWhisperService:
                 tracker.transcript_is_fallback = False
             raise RuntimeError(f"Audio transcription failed: {e}") from e
 
+    def _get_youtube_proxy_url(self) -> Optional[str]:
+        direct = (os.environ.get("YOUTUBE_PROXY_URL") or os.environ.get("YTDLP_PROXY") or "").strip()
+        if direct:
+            return direct
+        ws_user = os.environ.get("WEBSHARE_PROXY_USERNAME", "").strip()
+        ws_pass = os.environ.get("WEBSHARE_PROXY_PASSWORD", "").strip()
+        if ws_user and ws_pass:
+            u = urllib.parse.quote(ws_user, safe="")
+            p = urllib.parse.quote(ws_pass, safe="")
+            return f"http://{u}-rotate:{p}@p.webshare.io:80"
+        return None
+
+    def _get_yta_proxy_config(self):
+        try:
+            from youtube_transcript_api.proxies import WebshareProxyConfig, GenericProxyConfig
+        except ImportError:
+            return None
+        ws_user = os.environ.get("WEBSHARE_PROXY_USERNAME", "").strip()
+        ws_pass = os.environ.get("WEBSHARE_PROXY_PASSWORD", "").strip()
+        if ws_user and ws_pass:
+            return WebshareProxyConfig(proxy_username=ws_user, proxy_password=ws_pass)
+        direct = (os.environ.get("YOUTUBE_PROXY_URL") or os.environ.get("YTDLP_PROXY") or "").strip()
+        if direct:
+            return GenericProxyConfig(http_url=direct, https_url=direct)
+        return None
+
+    def _get_youtube_cookiefile(self) -> Optional[str]:
+        cookie_path = os.environ.get("YOUTUBE_COOKIES_FILE", "").strip()
+        if cookie_path and os.path.exists(cookie_path):
+            return cookie_path
+        b64_val = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
+        if not b64_val:
+            return None
+        target = os.path.join(tempfile.gettempdir(), "readinstead_yt_cookies.txt")
+        try:
+            raw_bytes = base64.b64decode(b64_val)
+            if raw_bytes:
+                with open(target, "wb") as f:
+                    f.write(raw_bytes)
+                return target
+        except Exception as e:
+            logger.warning(f"Failed to decode YOUTUBE_COOKIES_B64: {e}")
+        return None
+
+    def _urlopen_request(self, req: urllib.request.Request, timeout: int = 8):
+        proxy_url = self._get_youtube_proxy_url()
+        if proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+            return opener.open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def _build_ytdlp_common_opts(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        opts: Dict[str, Any] = {
+            'quiet': True,
+            'no_warnings': True,
+            'skip_download': True,
+            'ignore_no_formats_error': True,
+            'retries': 1,
+            'extractor_retries': 1,
+            'socket_timeout': 10,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android', 'ios', 'tv_embedded', 'web'],
+                }
+            },
+        }
+        proxy_url = self._get_youtube_proxy_url()
+        if proxy_url:
+            opts['proxy'] = proxy_url
+        cookiefile = self._get_youtube_cookiefile()
+        if cookiefile:
+            opts['cookiefile'] = cookiefile
+        if extra:
+            opts.update(extra)
+        return opts
+
+    def _query_player_clients_sync(self, youtube_id: str) -> Optional[Dict[str, Any]]:
+        """Queries YouTube's mobile/embedded player JSON endpoint for metadata and caption tracks."""
+        clients = [
+            (
+                {
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "androidSdkVersion": 34,
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+            ),
+            (
+                {
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.38",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "com.google.ios.youtube/20.10.38 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
+            ),
+            (
+                {
+                    "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                    "clientVersion": "2.0",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            ),
+        ]
+        for client_ctx, ua in clients:
+            try:
+                body = json.dumps({
+                    "context": {"client": client_ctx},
+                    "videoId": youtube_id,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    data=body,
+                    headers={"Content-Type": "application/json", "User-Agent": ua},
+                    method="POST",
+                )
+                with self._urlopen_request(req, timeout=8) as resp:
+                    if getattr(resp, "status", 200) != 200:
+                        continue
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                vd = data.get("videoDetails") or {}
+                caps = (
+                    (data.get("captions") or {})
+                    .get("playerCaptionsTracklistRenderer", {})
+                    .get("captionTracks", [])
+                )
+                if vd.get("lengthSeconds") or vd.get("title") or caps:
+                    return data
+            except Exception as e:
+                logger.debug(f"Player client {client_ctx['clientName']} note for {youtube_id}: {e}")
+        return None
+
+    def _extract_captions_from_player_data(self, player_data: Dict[str, Any]) -> Optional[str]:
+        caps = (
+            (player_data.get("captions") or {})
+            .get("playerCaptionsTracklistRenderer", {})
+            .get("captionTracks", [])
+        )
+        if not caps:
+            return None
+
+        def _track_rank(t: Dict[str, Any]):
+            lang = str(t.get("languageCode") or "").lower()
+            is_asr = str(t.get("kind") or "").lower() == "asr"
+            is_en = 0 if lang == "en" else (1 if lang.startswith("en") else 2)
+            return (is_en, 1 if is_asr else 0, lang)
+
+        for track in sorted(caps, key=_track_rank):
+            base_url = track.get("baseUrl")
+            if not base_url:
+                continue
+            # Try json3 first, then XML timedtext
+            try:
+                sep = "&" if "?" in base_url else "?"
+                req = urllib.request.Request(
+                    f"{base_url}{sep}fmt=json3",
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                )
+                with self._urlopen_request(req, timeout=8) as resp:
+                    raw_text = resp.read().decode("utf-8", errors="ignore")
+                if raw_text.lstrip().startswith("{"):
+                    jdata = json.loads(raw_text)
+                    blocks = []
+                    for ev in jdata.get("events", []):
+                        segs = ev.get("segs") or []
+                        txt = "".join(str(s.get("utf8") or "") for s in segs).replace("\n", " ").strip()
+                        if not txt:
+                            continue
+                        start_sec = int(float(ev.get("tStartMs", 0)) / 1000.0)
+                        blocks.append(f"[{self.format_duration(start_sec)}] {html.unescape(txt)}")
+                    res = " ".join(blocks)
+                    if self.validate_transcript(res):
+                        return res
+            except Exception:
+                pass
+
+            try:
+                req = urllib.request.Request(
+                    base_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                )
+                with self._urlopen_request(req, timeout=8) as resp:
+                    xml_text = resp.read().decode("utf-8", errors="ignore")
+                if "<" in xml_text:
+                    root = ET.fromstring(xml_text)
+                    blocks = []
+                    for elem in root.iter():
+                        if elem.tag.endswith(("text", "p")):
+                            txt = "".join(elem.itertext()).replace("\n", " ").strip()
+                            if not txt:
+                                continue
+                            if "t" in elem.attrib:
+                                start_sec = int(float(elem.attrib["t"]) / 1000.0)
+                            else:
+                                start_sec = int(float(elem.attrib.get("start", 0)))
+                            blocks.append(f"[{self.format_duration(start_sec)}] {html.unescape(txt)}")
+                    res = " ".join(blocks)
+                    if self.validate_transcript(res):
+                        return res
+            except Exception:
+                continue
+        return None
+
     async def fetch_youtube_metadata(self, youtube_id: str) -> Dict[str, Any]:
         """Fetches real YouTube video title, channel, duration, description, and thumbnail."""
         t0 = time.perf_counter()
@@ -353,7 +565,7 @@ class LocalWhisperService:
             try:
                 url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={youtube_id}&format=json"
                 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with self._urlopen_request(req, timeout=6) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode('utf-8'))
                         if data.get("title"):
@@ -363,7 +575,7 @@ class LocalWhisperService:
             except Exception as e:
                 logger.debug(f"oEmbed fetch note for {youtube_id}: {e}")
 
-            # 2. HTML Page Extraction (strict 5s timeout)
+            # 2. HTML Page Extraction (strict 6s timeout)
             try:
                 url = f"https://www.youtube.com/watch?v={youtube_id}"
                 req = urllib.request.Request(
@@ -373,37 +585,37 @@ class LocalWhisperService:
                         'Accept-Language': 'en-US,en;q=0.9',
                     }
                 )
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with self._urlopen_request(req, timeout=6) as resp:
                     if resp.status == 200:
-                        html = resp.read().decode('utf-8', errors='ignore')
+                        html_body = resp.read().decode('utf-8', errors='ignore')
 
-                        title_match = re.search(r'<title>(.*?)(?: - YouTube)?</title>', html, re.IGNORECASE)
+                        title_match = re.search(r'<title>(.*?)(?: - YouTube)?</title>', html_body, re.IGNORECASE)
                         if title_match and not res.get("title"):
                             clean_t = title_match.group(1).replace(" - YouTube", "").strip()
                             if clean_t and clean_t.lower() != "youtube":
                                 res["title"] = clean_t
 
-                        channel_match = re.search(r'"author":"([^"]+)"', html)
+                        channel_match = re.search(r'"author":"([^"]+)"', html_body)
                         if channel_match and not res.get("channel"):
                             res["channel"] = channel_match.group(1).strip()
 
-                        desc_match = re.search(r'"shortDescription":"(.*?)"', html)
+                        desc_match = re.search(r'"shortDescription":"(.*?)"', html_body)
                         if desc_match:
                             try:
                                 res["description"] = json.loads(f'"{desc_match.group(1)}"')
                             except Exception:
                                 res["description"] = desc_match.group(1)
 
-                        len_match = re.search(r'"lengthSeconds"\s*:\s*"(\d+)"', html)
+                        len_match = re.search(r'"lengthSeconds"\s*:\s*"(\d+)"', html_body)
                         dur_sec = None
                         if len_match:
                             dur_sec = int(len_match.group(1))
                         else:
-                            dur_match = re.search(r'"approxDurationMs"\s*:\s*"(\d+)"', html)
+                            dur_match = re.search(r'"approxDurationMs"\s*:\s*"(\d+)"', html_body)
                             if dur_match:
                                 dur_sec = int(int(dur_match.group(1)) / 1000)
                             else:
-                                meta_dur = re.search(r'<meta itemprop="duration" content="PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"', html)
+                                meta_dur = re.search(r'<meta itemprop="duration" content="PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"', html_body)
                                 if meta_dur:
                                     h = int(meta_dur.group(1) or 0)
                                     m = int(meta_dur.group(2) or 0)
@@ -416,19 +628,31 @@ class LocalWhisperService:
             except Exception as e:
                 logger.debug(f"HTML metadata extraction note for {youtube_id}: {e}")
 
-            # 3. Reliable yt-dlp fallback if HTML did not yield duration or title
+            # 3. Mobile/embedded player JSON fallback before yt-dlp
+            if not res.get("duration_seconds") or not res.get("title"):
+                player_data = self._query_player_clients_sync(youtube_id)
+                if player_data:
+                    vd = player_data.get("videoDetails") or {}
+                    if not res.get("title") and vd.get("title"):
+                        res["title"] = str(vd["title"]).strip()
+                    if not res.get("channel") and vd.get("author"):
+                        res["channel"] = str(vd["author"]).strip()
+                    if not res.get("description") and vd.get("shortDescription"):
+                        res["description"] = str(vd["shortDescription"])
+                    if not res.get("duration_seconds") and vd.get("lengthSeconds"):
+                        try:
+                            p_dur = int(vd["lengthSeconds"])
+                            if p_dur > 0:
+                                res["duration_seconds"] = p_dur
+                                res["duration"] = self.format_duration(p_dur)
+                        except (TypeError, ValueError):
+                            pass
+
+            # 4. Reliable yt-dlp fallback if HTML/player API did not yield duration or title
             if not res.get("duration_seconds") or not res.get("title"):
                 try:
                     import yt_dlp
-                    ydl_opts = {
-                        'quiet': True,
-                        'no_warnings': True,
-                        'skip_download': True,
-                        'ignore_no_formats_error': True,
-                        'retries': 0,
-                        'extractor_retries': 0,
-                        'socket_timeout': 5,
-                    }
+                    ydl_opts = self._build_ytdlp_common_opts()
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info = ydl.extract_info(f"https://www.youtube.com/watch?v={youtube_id}", download=False)
                     if info:
@@ -495,10 +719,20 @@ class LocalWhisperService:
                     blocks.append(f"[{ts}] {clean_line}")
                 return " ".join(blocks)
 
+            proxy_config = self._get_yta_proxy_config()
+
+            def _make_yta_client():
+                if proxy_config is not None:
+                    try:
+                        return YouTubeTranscriptApi(proxy_config=proxy_config)
+                    except TypeError:
+                        return YouTubeTranscriptApi()
+                return YouTubeTranscriptApi()
+
             # 1. Obtain TranscriptList (supports both youtube-transcript-api >= 1.0 and 0.6.x)
             t_list = None
             try:
-                api = YouTubeTranscriptApi()
+                api = _make_yta_client()
                 if hasattr(api, 'list'):
                     t_list = api.list(youtube_id)
             except Exception as e:
@@ -564,7 +798,7 @@ class LocalWhisperService:
 
             # Direct fetch fallback (v1.x instance .fetch or v0.6.x .get_transcript)
             try:
-                api = YouTubeTranscriptApi()
+                api = _make_yta_client()
                 if hasattr(api, 'fetch'):
                     raw_data = api.fetch(youtube_id, languages=preferred_en)
                     res = format_segments(raw_data)
@@ -586,24 +820,17 @@ class LocalWhisperService:
         return None
 
     def _fetch_ytdlp_subtitles_sync(self, youtube_id: str) -> Optional[str]:
-        """Layer 2: Extract subtitles using yt-dlp without downloading media, preferring English and deduplicating rolling lines."""
+        """Layer 2: Extract subtitles using yt-dlp or mobile player API without downloading media."""
         try:
             import yt_dlp
             with tempfile.TemporaryDirectory() as tmpdir:
-                ydl_opts = {
-                    'skip_download': True,
+                ydl_opts = self._build_ytdlp_common_opts({
                     'writeautomaticsub': True,
                     'writesubtitles': True,
-                    'ignore_no_formats_error': True,
                     'subtitleslangs': ['en', 'en-US', 'en-GB', 'en.*'],
                     'subtitlesformat': 'vtt/srt/best',
                     'outtmpl': os.path.join(tmpdir, 'sub'),
-                    'quiet': True,
-                    'no_warnings': True,
-                    'retries': 0,
-                    'extractor_retries': 0,
-                    'socket_timeout': 5,
-                }
+                })
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([f"https://www.youtube.com/watch?v={youtube_id}"])
 
@@ -647,6 +874,16 @@ class LocalWhisperService:
                             return res
         except Exception as e:
             logger.debug(f"yt-dlp subtitle extraction note for {youtube_id}: {e}")
+
+        # Mobile/embedded player JSON fallback if yt-dlp could not extract subtitles
+        try:
+            player_data = self._query_player_clients_sync(youtube_id)
+            if player_data:
+                res = self._extract_captions_from_player_data(player_data)
+                if res and self.validate_transcript(res):
+                    return res
+        except Exception as e:
+            logger.debug(f"Player API subtitle extraction note for {youtube_id}: {e}")
         return None
 
     async def fetch_youtube_transcript(self, youtube_id: str) -> Optional[str]:
